@@ -1,0 +1,57 @@
+# Visual Studio build outputs and local IDE state
+.vs/
+**/x64/
+**/Debug/
+**/Release/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.tlog
+*.log
+*.lastbuildstate
+*.suo
+*.sdf
+*.opensdf
+*.ipch
+*.vcxproj.user
+
+# Generated result images
+**/FinalOutModels/*
+!**/FinalOutModels/.gitkeep
+**/FinalOutModels-copy/
+
+# Descriptor and training data
+*.yml
+*.yaml
+**/FV/
+**/FVNewPFu/
+
+# Windows image file caches
+Thumbs.db
+ehthumbs.db
+
+# Folder config file
+Desktop.ini
+
+# Recycle Bin used on file shares
+$RECYCLE.BIN/
+
+# Windows Installer files
+*.cab
+*.msi
+*.msm
+*.msp
+
+# Windows shortcuts
+*.lnk
+
+# OSX
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
