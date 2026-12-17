@@ -156,3 +156,101 @@ def test_cli_extract_stdout_and_file(tmp_path: Path) -> None:
         ["extract", "--input", str(img_path), "--method", "invalid_method"],
     )
     assert bad_method_res.exit_code != 0
+
+
+def test_cli_train_bank_and_inspect_end_to_end(tmp_path: Path) -> None:
+    """Verify `hfor train-bank` and `hfor inspect` end-to-end on nominal and anomalous images."""
+    ds_dir = tmp_path / "ds_p3"
+    gen_res = runner.invoke(
+        app,
+        [
+            "generate-dataset",
+            "--output",
+            str(ds_dir),
+            "--seed",
+            "42",
+            "--golden-per-archetype",
+            "2",
+            "--nominal-per-archetype",
+            "4",
+            "--anomalies-per-type",
+            "1",
+        ],
+    )
+    assert gen_res.exit_code == 0
+
+    bank_path = tmp_path / "bank.json"
+    train_res = runner.invoke(
+        app,
+        ["train-bank", "--dataset", str(ds_dir), "--output", str(bank_path)],
+    )
+    assert train_res.exit_code == 0
+    train_summary = json.loads(train_res.stdout)
+    assert train_summary["status"] == "ok"
+    assert sorted(train_summary["archetypes"]) == [
+        "circular_badge",
+        "octagonal_sign",
+        "rectangular_plate",
+    ]
+    assert bank_path.is_file()
+
+    # Nominal sample passes with exit code 0 even with --fail-on-anomaly.
+    nom_img = ds_dir / "images" / "circular_badge_nominal_val_000.png"
+    nom_graph_out = tmp_path / "out" / "nom_graph.json"
+    nom_res = runner.invoke(
+        app,
+        [
+            "inspect",
+            "--input",
+            str(nom_img),
+            "--bank",
+            str(bank_path),
+            "--output-graph",
+            str(nom_graph_out),
+            "--fail-on-anomaly",
+        ],
+    )
+    assert nom_res.exit_code == 0
+    nom_summary = json.loads(nom_res.stdout)
+    assert nom_summary["status"] == "ok"
+    assert nom_summary["object_class"] == "circular_badge"
+    assert nom_summary["is_anomalous"] is False
+    assert nom_graph_out.is_file()
+
+    # Anomalous sample outputs graph, report, and overlay PNG, and exits 2 with --fail-on-anomaly.
+    anom_img = ds_dir / "images" / "octagonal_sign_anomaly_spatial_drift_000.png"
+    anom_graph = tmp_path / "out" / "anom_graph.json"
+    anom_overlay = tmp_path / "out" / "anom_overlay.png"
+    anom_report = tmp_path / "out" / "anom_report.json"
+    anom_res = runner.invoke(
+        app,
+        [
+            "inspect",
+            "--input",
+            str(anom_img),
+            "--bank",
+            str(bank_path),
+            "--output-graph",
+            str(anom_graph),
+            "--output-overlay",
+            str(anom_overlay),
+            "--output-report",
+            str(anom_report),
+            "--fail-on-anomaly",
+        ],
+    )
+    assert anom_res.exit_code == 2
+    anom_summary = json.loads(anom_res.stdout)
+    assert anom_summary["status"] == "anomalous"
+    assert anom_summary["object_class"] == "octagonal_sign"
+    assert anom_summary["is_anomalous"] is True
+    assert "spatial_drift" in anom_summary["anomaly_types"]
+    assert anom_graph.is_file()
+    assert anom_overlay.is_file()
+    assert anom_report.is_file()
+
+    bad_splits = runner.invoke(
+        app,
+        ["train-bank", "--dataset", str(ds_dir), "--output", str(bank_path), "--splits", "bad"],
+    )
+    assert bad_splits.exit_code != 0
