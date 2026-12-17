@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 
 from hfor import __version__
+from hfor.anomaly import inspect_image
 from hfor.datasets import generate_dataset, load_image_file
 from hfor.descriptors import DescriptorConfig
 from hfor.extraction import (
@@ -26,7 +27,13 @@ from hfor.extraction import (
     ThresholdMethod,
     extract_hierarchy_graph,
 )
-from hfor.schema import SCHEMA_VERSION, export_json_schema, save_graph
+from hfor.models import (
+    fit_reference_bank_from_dataset,
+    load_reference_bank,
+    save_reference_bank,
+)
+from hfor.schema import SCHEMA_VERSION, DatasetSplit, export_json_schema, save_graph
+from hfor.viz import render_anomaly_overlay, save_overlay_image
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -267,3 +274,149 @@ def extract_cmd(
         typer.echo(json.dumps(summary, indent=2))
         return
     typer.echo(graph.model_dump_json(indent=2))
+
+
+def _resolve_dataset_splits(splits_raw: str) -> tuple[DatasetSplit, ...]:
+    """Parse and validate comma-separated ``DatasetSplit`` names."""
+    items = [part.strip() for part in splits_raw.split(",") if part.strip()]
+    if not items:
+        msg = "At least one split must be provided via --splits."
+        raise typer.BadParameter(msg, param_hint="--splits")
+
+    resolved: list[DatasetSplit] = []
+    for item in items:
+        if item == "golden":
+            resolved.append("golden")
+        elif item == "nominal_val":
+            resolved.append("nominal_val")
+        elif item == "anomaly_test":
+            resolved.append("anomaly_test")
+        else:
+            msg = (
+                f"Unsupported split '{item}'. Expected comma-separated values from: "
+                "golden, nominal_val, anomaly_test."
+            )
+            raise typer.BadParameter(msg, param_hint="--splits")
+    return tuple(resolved)
+
+
+@app.command(name="train-bank")
+def train_bank_cmd(
+    dataset: Annotated[
+        Path,
+        typer.Option("--dataset", "-d", help="Dataset directory containing manifest.json."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output path for NominalReferenceBank JSON."),
+    ],
+    splits: Annotated[
+        str,
+        typer.Option("--splits", help="Comma-separated nominal dataset splits to fit."),
+    ] = "golden,nominal_val",
+    method: Annotated[
+        str,
+        typer.Option("--method", help="Segmentation method (otsu, adaptive, fixed, canny)."),
+    ] = "otsu",
+    harmonics: Annotated[
+        int,
+        typer.Option("--harmonics", min=2, max=64, help="EFD and Persoon-Fu harmonics count."),
+    ] = 10,
+) -> None:
+    """Fit and persist a NominalReferenceBank from a nominal synthetic/captured dataset."""
+    resolved_splits = _resolve_dataset_splits(splits)
+    resolved_method = _resolve_threshold_method(method)
+    resample_points = max(128, 2 * harmonics + 16)
+    e_cfg = ExtractionConfig(
+        preprocess=PreprocessConfig(method=resolved_method),
+        descriptors=DescriptorConfig(
+            efd_harmonics=harmonics,
+            persoon_fu_harmonics=harmonics,
+            resample_points=resample_points,
+        ),
+    )
+    bank = fit_reference_bank_from_dataset(
+        dataset,
+        splits=resolved_splits,
+        extraction_config=e_cfg,
+    )
+    save_reference_bank(bank, output)
+    summary = {
+        "status": "ok",
+        "output_path": str(output),
+        "archetypes": list(bank.list_object_classes()),
+        "slot_counts": {k: len(v.slots) for k, v in bank.archetypes.items()},
+        "sample_counts": {k: v.sample_count for k, v in bank.archetypes.items()},
+    }
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command(name="inspect")
+def inspect_cmd(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", "-i", help="Input grayscale or color image path."),
+    ],
+    bank_path: Annotated[
+        Path,
+        typer.Option("--bank", "-b", help="NominalReferenceBank JSON path."),
+    ],
+    object_class: Annotated[
+        str | None,
+        typer.Option("--object-class", help="Optional target object class (auto if omitted)."),
+    ] = None,
+    output_graph: Annotated[
+        Path | None,
+        typer.Option("--output-graph", "-g", help="Optional path to write scored HierarchyGraph."),
+    ] = None,
+    output_overlay: Annotated[
+        Path | None,
+        typer.Option("--output-overlay", "-v", help="Optional path to write overlay PNG."),
+    ] = None,
+    output_report: Annotated[
+        Path | None,
+        typer.Option("--output-report", "-r", help="Optional path to write InspectionReport JSON."),
+    ] = None,
+    fail_on_anomaly: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-anomaly/--no-fail-on-anomaly",
+            help="Exit with code 2 when an anomaly is detected.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect an image against a NominalReferenceBank and localize micro-anomalies."""
+    image = load_image_file(input_path)
+    bank = load_reference_bank(bank_path)
+    report = inspect_image(
+        image,
+        bank,
+        source_image_id=input_path.stem,
+        object_class=object_class,
+    )
+
+    if output_graph is not None:
+        save_graph(report.scored_graph, output_graph)
+    if output_overlay is not None:
+        overlay = render_anomaly_overlay(image, report)
+        save_overlay_image(overlay, output_overlay)
+    if output_report is not None:
+        output_report.parent.mkdir(parents=True, exist_ok=True)
+        output_report.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    summary = {
+        "status": "anomalous" if report.is_anomalous else "ok",
+        "object_class": report.object_class,
+        "is_anomalous": report.is_anomalous,
+        "max_fused_score": report.max_fused_score,
+        "matched_slot_count": report.matched_slot_count,
+        "expected_slot_count": report.expected_slot_count,
+        "anomaly_count": len(report.localized_regions),
+        "anomaly_types": [flag.anomaly_type.value for flag in report.scored_graph.anomaly_summary],
+        "output_graph": str(output_graph) if output_graph is not None else None,
+        "output_overlay": str(output_overlay) if output_overlay is not None else None,
+        "output_report": str(output_report) if output_report is not None else None,
+    }
+    typer.echo(json.dumps(summary, indent=2))
+    if fail_on_anomaly and report.is_anomalous:
+        raise typer.Exit(code=2)
