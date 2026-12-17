@@ -24,7 +24,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 ## 3. Current Active Phase
 
 - **Active Branch**: `firstpass`
-- **Current Active Phase**: `Phase 1` (`ready for planning`)
+- **Current Active Phase**: `Phase 2` (`ready for planning`)
 
 ---
 
@@ -33,7 +33,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 | Phase | Title | Status | Key Deliverables |
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | Clean Branch Bootstrap, `docs/` Governance & Dockerized Dev/Test Harness | `done` | Clean orphan `firstpass` branch, `AGENTS.md` + `docs/` hierarchy, multi-stage `Dockerfile`, `docker-compose.yml`, `Makefile`, typed `hfor` package & smoke tests |
-| **Phase 1** | Canonical Parent–Child Schema & Deterministic Golden/Anomaly Dataset | `pending` | Pydantic v2 hierarchical graph schema (forward-compatible with Pass 2), deterministic synthetic generator for golden assemblies + micro-anomalies (missing/extra child, spatial drift, rotation/scale shift, shape defect) |
+| **Phase 1** | Canonical Parent–Child Schema & Deterministic Golden/Anomaly Dataset | `done` | Pydantic v2 hierarchical graph schema (forward-compatible with Pass 2), deterministic synthetic generator for golden assemblies + micro-anomalies (missing/extra child, spatial drift, rotation/scale shift, shape defect) |
 | **Phase 2** | Classical Extraction Core (`RETR_TREE`, Pose Canonicalization & Vectorized FDs) | `pending` | Binary/edge preprocessing, `RETR_TREE` contour tree builder with concentric border filtering, `minAreaRect`/Procrustes parent canonicalization, vectorized normalized EFD & Persoon–Fu descriptors + geometric moments |
 | **Phase 3** | Statistical Reference Bank, Slot Matcher & Micro-Anomaly Localization Overlays | `pending` | Per-node statistical anomaly scoring (Mahalanobis, Isolation Forest, One-Class SVM via `scikit-learn`), structural tree delta checks, exact pixel/contour anomaly overlay renderer & CLI inference pipeline |
 | **Phase 4** | Benchmarking, Runtime Container Hardening & Remote Host Verification | `pending` | End-to-end latency/accuracy benchmarks on synthetic + mounted `/data` fixtures, hardened runtime Docker verification on local WSL2 & `xxx@100.100.1.1`, and readiness handoff for `secondpass` |

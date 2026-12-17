@@ -71,3 +71,17 @@ src/hfor/
 4. **Pass 1 / Pass 2 Branch & Schema Governance**:
    - Clean orphan branches (`firstpass`, future `secondpass`) sharing a versioned Pydantic v2 parent–child JSON graph contract (`schema_version`, extensible optional `embedding_ref` / `jepa_residual` slots).
    - Local `dev_12_17_2026/` planning workspace preserved untracked on disk and ignored via `.gitignore` and `.dockerignore`.
+
+---
+
+## 6. Phase 1 Resolved Schema & Dataset Contracts
+
+1. **Canonical Hierarchical Graph Contract (`src/hfor/schema/`)**:
+   - `SCHEMA_VERSION = "1.0.0"` with immutable Pydantic v2 models (`ConfigDict(frozen=True, extra="forbid")`, zero `Any` types): `Point2D`, `BoundingBox`, `OrientedPose`, `RelativeGeometry`, `GeometricFeatures`, `DescriptorPayload`, `StatisticalScores`, `AnomalyFlag`, `EmbeddingRef`, `JepaResidual`, `HierarchyNode`, `HierarchyGraph`.
+   - `HierarchyGraph` validates unique `node_id`s, single root (`parent_id is None`, `depth == 0`), exact depth progression (`node.depth == parent.depth + 1`), and bidirectional `parent_id`/`child_ids` consistency, plus JSON round-tripping (`save_graph` / `load_graph`) and JSON Schema export (`export_json_schema`).
+   - Pass 2 continuity is guaranteed via optional `EmbeddingRef` (inline vector or FAISS/Qdrant pointer) and `JepaResidual` (`l2_residual`, `cosine_distance`, `context_node_ids`, `predicted_embedding_ref`) slots on every `HierarchyNode`, plus `memory_bank_score` / `jepa_residual_score` / `fused_anomaly_score` fields in `StatisticalScores` and `appearance_defect` / `jepa_context_mismatch` in `AnomalyType`.
+2. **Dataset Contract & Deterministic Generator (`src/hfor/datasets/`)**:
+   - Dataset models (`AnomalySpec`, `SampleRecord`, `SampleIndexEntry`, `DatasetManifest`) index `golden`, `nominal_val`, and `anomaly_test` splits with manifest count integrity validation.
+   - Three depth-2 assembly archetypes (`octagonal_sign` with 7 nodes, `circular_badge` with 6 nodes, `rectangular_plate` with 9 nodes) use alternating foreground/cutout polarity and explicit geometric clearances verified to preserve exact `cv2.RETR_TREE` contour counts and `max_depth == 2`.
+   - Six deterministic Pass 1 micro-anomaly injectors (`missing_child`, `extra_child`, `spatial_drift`, `rotation_shift`, `scale_shift`, `shape_defect` with `"notch"`/`"burr"`/`"squash"` modes) synchronize pixel rendering with ground-truth `HierarchyGraph`, `anomaly_flags`, and localized `anomaly_regions`.
+   - `RelativeGeometry` (`offset`, `scale_ratio`, `orientation_delta_deg`, `area_ratio`) is computed in each direct parent's canonical frame and verified invariant under `RenderConfig` global translation, rotation, and scale.
