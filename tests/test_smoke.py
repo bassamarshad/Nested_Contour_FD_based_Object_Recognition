@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from hfor import SCHEMA_VERSION, __version__
 from hfor.cli import _compute_max_tree_depth, app, run_health_check
+from hfor.schema import load_graph
 
 runner = CliRunner()
 
@@ -99,3 +100,59 @@ def test_cli_generate_dataset(tmp_path: Path) -> None:
     assert summary["base_seed"] == 101
     assert summary["sample_count"] == 24
     assert (out_dir / "manifest.json").is_file()
+
+
+def test_cli_extract_stdout_and_file(tmp_path: Path) -> None:
+    """Verify `hfor extract` outputs valid HierarchyGraph JSON to file and stdout."""
+    ds_dir = tmp_path / "ds"
+    gen_res = runner.invoke(
+        app,
+        [
+            "generate-dataset",
+            "--output",
+            str(ds_dir),
+            "--seed",
+            "11",
+            "--golden-per-archetype",
+            "1",
+            "--nominal-per-archetype",
+            "0",
+            "--anomalies-per-type",
+            "0",
+        ],
+    )
+    assert gen_res.exit_code == 0
+
+    img_path = ds_dir / "images" / "octagonal_sign_golden_000.png"
+    out_graph = tmp_path / "extracted" / "oct_graph.json"
+    file_res = runner.invoke(
+        app,
+        [
+            "extract",
+            "--input",
+            str(img_path),
+            "--output",
+            str(out_graph),
+            "--object-class",
+            "octagonal_sign",
+        ],
+    )
+    assert file_res.exit_code == 0
+    summary = json.loads(file_res.stdout)
+    assert summary["status"] == "ok"
+    assert summary["node_count"] == 7
+    assert summary["max_depth"] == 2
+    loaded = load_graph(out_graph)
+    assert loaded.object_class == "octagonal_sign"
+    assert len(loaded.nodes[0].descriptor_vector.raw_vector) == 49
+
+    stdout_res = runner.invoke(app, ["extract", "--input", str(img_path)])
+    assert stdout_res.exit_code == 0
+    stdout_payload = json.loads(stdout_res.stdout)
+    assert len(stdout_payload["nodes"]) == 7
+
+    bad_method_res = runner.invoke(
+        app,
+        ["extract", "--input", str(img_path), "--method", "invalid_method"],
+    )
+    assert bad_method_res.exit_code != 0
