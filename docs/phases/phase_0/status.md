@@ -31,6 +31,7 @@ All verification gates passed inside Docker after the final code edit:
 - `docker compose run --rm app health`: exited `0` (output JSON with `"status": "ok"`, `"package": "hfor"`, `"version": "0.1.0"`, `"opencv_version": "4.14.0"`, `"numpy_version": "2.4.6"`, `"scipy_version": "1.17.1"`, `"sklearn_version": "1.9.1"`, `"pydantic_version": "2.14.4"`, `"retr_tree_ok": true`, `"retr_tree_contours": 3`, `"retr_tree_max_depth": 2`).
 - `docker compose run --rm app version`: exited `0` (`hfor 0.1.0`).
 - `git status -sb` & workspace inspection: confirmed zero stray `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.coverage`, `*.egg-info`, `data/`, or `artifacts/` in the workspace, and `dev_12_17_2026/` untouched and ignored.
+- `git push -u origin firstpass`: exited `0` (`* [new branch] firstpass -> firstpass`, tracking `origin/firstpass`).
 
 ## Next Phase Handoff
 
