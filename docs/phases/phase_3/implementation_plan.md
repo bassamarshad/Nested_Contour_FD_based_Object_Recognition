@@ -54,7 +54,7 @@
 - [x] **P3-5: Add `hfor train-bank` and `hfor inspect` CLI commands & update top-level package exports** | Agent: Main | Model: Tier 2 | Files: `src/hfor/cli.py`, `src/hfor/__init__.py` | Verify: `docker compose run --rm lint`
 - [x] **P3-6: Write comprehensive test suites for reference bank, slot matching, all 18 anomaly scenarios, overlays & CLI** | Agent: Main | Model: Tier 2 | Files: `tests/test_models.py`, `tests/test_anomaly.py`, `tests/test_viz.py`, `tests/test_smoke.py` | Verify: `docker compose run --rm lint && docker compose run --rm test`
 - [x] **P3-7: Rebuild Docker images, verify runtime `generate-dataset` -> `train-bank` -> `inspect` end-to-end & commit Milestone 3** | Agent: Main | Model: Tier 2 | Files: `hfor-dev:local`, `hfor-runtime:local` | Verify: `docker compose build dev app` & runtime CLI pipeline exits 0 with valid JSON + PNG overlay and clean workspace
-- [ ] **P3-8: Close Phase 3 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_3/implementation_plan.md`, `docs/phases/phase_3/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
+- [x] **P3-8: Close Phase 3 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_3/implementation_plan.md`, `docs/phases/phase_3/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
 
 ---
 
