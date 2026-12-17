@@ -1,0 +1,21 @@
+# Local planning/context workspace (untracked)
+dev_12_17_2026/
+
+# Python / build / test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.coverage
+htmlcov/
+.env
+.venv/
+
+# Runtime datasets and generated artifacts
+data/
+artifacts/

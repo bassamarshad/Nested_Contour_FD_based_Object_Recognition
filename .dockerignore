@@ -1,0 +1,13 @@
+.git/
+.gitignore
+dev_12_17_2026/
+data/
+artifacts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
