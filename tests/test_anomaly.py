@@ -10,6 +10,7 @@ import pytest
 from numpy.typing import NDArray
 
 from hfor.anomaly import (
+    BankInspector,
     InspectionReport,
     ScoringConfig,
     ShapeScorerMode,
@@ -330,3 +331,31 @@ def test_abnormal_depth_detection(reference_bank: NominalReferenceBank) -> None:
         for flag in report.scored_graph.anomaly_summary
     )
     assert any(reg.anomaly_type == AnomalyType.ABNORMAL_DEPTH for reg in report.localized_regions)
+
+
+def test_bank_inspector_matches_uncached_image_inspection(
+    reference_bank: NominalReferenceBank,
+) -> None:
+    """Verify BankInspector.inspect_image yields identical reports to uncached inspect_image."""
+    inspector = BankInspector(reference_bank)
+    sample = generate_sample(
+        AssemblyType.RECTANGULAR_PLATE,
+        seed=812,
+        split="anomaly_test",
+        anomaly_spec=make_default_anomaly_spec(
+            AssemblyType.RECTANGULAR_PLATE,
+            AnomalyType.ROTATION_SHIFT,
+        ),
+        render_config=RenderConfig.nominal_jitter(),
+    )
+    uncached = inspect_image(
+        sample.image,
+        reference_bank,
+        source_image_id=sample.record.sample_id,
+    )
+    cached = inspector.inspect_image(
+        sample.image,
+        source_image_id=sample.record.sample_id,
+    )
+    assert cached.model_dump() == uncached.model_dump()
+    assert cached.is_anomalous is True

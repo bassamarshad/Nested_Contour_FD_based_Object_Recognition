@@ -254,3 +254,71 @@ def test_cli_train_bank_and_inspect_end_to_end(tmp_path: Path) -> None:
         ["train-bank", "--dataset", str(ds_dir), "--output", str(bank_path), "--splits", "bad"],
     )
     assert bad_splits.exit_code != 0
+
+
+def test_cli_benchmark_synthetic_and_data_modes(tmp_path: Path) -> None:
+    """Verify `hfor benchmark` runs synthetic, data, and error validation cleanly."""
+    data_dir = tmp_path / "bench_ds"
+    gen_res = runner.invoke(
+        app,
+        [
+            "generate-dataset",
+            "--output",
+            str(data_dir),
+            "--seed",
+            "55",
+            "--golden-per-archetype",
+            "1",
+            "--nominal-per-archetype",
+            "2",
+            "--anomalies-per-type",
+            "1",
+        ],
+    )
+    assert gen_res.exit_code == 0
+
+    out_json = tmp_path / "bench" / "report.json"
+    out_md = tmp_path / "bench" / "report.md"
+    bench_res = runner.invoke(
+        app,
+        [
+            "benchmark",
+            "--mode",
+            "all",
+            "--data-dir",
+            str(data_dir),
+            "--nominal-per-archetype",
+            "1",
+            "--anomalies-per-type",
+            "1",
+            "--no-multi-object",
+            "--no-overlay",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+    )
+    assert bench_res.exit_code == 0
+    payload = json.loads(bench_res.stdout)
+    assert payload["status"] == "ok"
+    assert payload["mode"] == "all"
+    assert payload["synthetic"]["true_positive_rate"] >= 0.90
+    assert payload["synthetic"]["false_positive_rate"] == 0.0
+    assert payload["synthetic"]["f1_score"] >= 0.94
+    assert payload["data_dir"]["mode"] == "manifest"
+    assert payload["data_dir"]["detection_accuracy"] == 1.0
+    assert out_json.is_file()
+    assert out_md.is_file()
+
+    bad_mode = runner.invoke(app, ["benchmark", "--mode", "invalid"])
+    assert bad_mode.exit_code != 0
+
+    missing_data = runner.invoke(app, ["benchmark", "--mode", "data"])
+    assert missing_data.exit_code != 0
+
+    same_seed = runner.invoke(
+        app,
+        ["benchmark", "--mode", "synthetic", "--train-seed", "42", "--eval-seed", "42"],
+    )
+    assert same_seed.exit_code != 0
