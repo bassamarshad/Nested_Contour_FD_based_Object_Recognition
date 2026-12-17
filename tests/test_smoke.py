@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from typer.testing import CliRunner
 
-from hfor import __version__
-from hfor.cli import app, run_health_check
+from hfor import SCHEMA_VERSION, __version__
+from hfor.cli import _compute_max_tree_depth, app, run_health_check
 
 runner = CliRunner()
 
 
 def test_package_version() -> None:
-    """Verify package version matches the Phase 0 scaffold release."""
+    """Verify package version and schema version match Phase 1 scaffold."""
     assert __version__ == "0.1.0"
+    assert SCHEMA_VERSION == "1.0.0"
+
+
+def test_compute_max_tree_depth_empty() -> None:
+    """Verify empty contour hierarchy returns depth 0."""
+    assert _compute_max_tree_depth(None, 0) == 0
 
 
 def test_run_health_check_retr_tree() -> None:
@@ -49,3 +56,46 @@ def test_cli_health_json() -> None:
     assert payload["retr_tree_ok"] is True
     assert payload["retr_tree_contours"] == 3
     assert payload["retr_tree_max_depth"] == 2
+
+
+def test_cli_schema_stdout_and_file(tmp_path: Path) -> None:
+    """Verify `hfor schema` emits valid JSON Schema to stdout and optional file."""
+    stdout_res = runner.invoke(app, ["schema"])
+    assert stdout_res.exit_code == 0
+    schema_payload = json.loads(stdout_res.stdout)
+    assert "properties" in schema_payload
+    assert "nodes" in schema_payload["properties"]
+
+    schema_file = tmp_path / "out" / "hierarchy_schema.json"
+    file_res = runner.invoke(app, ["schema", "--output", str(schema_file)])
+    assert file_res.exit_code == 0
+    confirm = json.loads(file_res.stdout)
+    assert confirm["status"] == "ok"
+    assert confirm["schema_version"] == SCHEMA_VERSION
+    assert schema_file.is_file()
+
+
+def test_cli_generate_dataset(tmp_path: Path) -> None:
+    """Verify `hfor generate-dataset` writes a valid manifest and images."""
+    out_dir = tmp_path / "cli_ds"
+    res = runner.invoke(
+        app,
+        [
+            "generate-dataset",
+            "--output",
+            str(out_dir),
+            "--seed",
+            "101",
+            "--golden-per-archetype",
+            "1",
+            "--nominal-per-archetype",
+            "1",
+            "--anomalies-per-type",
+            "1",
+        ],
+    )
+    assert res.exit_code == 0
+    summary = json.loads(res.stdout)
+    assert summary["base_seed"] == 101
+    assert summary["sample_count"] == 24
+    assert (out_dir / "manifest.json").is_file()
