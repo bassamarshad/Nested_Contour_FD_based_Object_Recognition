@@ -39,7 +39,7 @@
 - [x] **P1-4: Add `hfor schema` and `hfor generate-dataset` CLI commands & update package exports** | Agent: Main | Model: Tier 2 | Files: `src/hfor/cli.py`, `src/hfor/__init__.py` | Verify: `docker compose run --rm lint`
 - [x] **P1-5: Write schema, dataset determinism, OpenCV `RETR_TREE` topology, and CLI test suites** | Agent: Main | Model: Tier 2 | Files: `tests/test_schema.py`, `tests/test_datasets.py`, `tests/test_smoke.py` | Verify: `docker compose run --rm lint && docker compose run --rm test`
 - [x] **P1-6: Rebuild Docker images, verify runtime CLI (`health`, `schema`, `generate-dataset`) & commit Milestone 1** | Agent: Main | Model: Tier 2 | Files: `hfor-dev:local`, `hfor-runtime:local` | Verify: `docker compose build dev app` & `docker compose run --rm app schema` & `docker compose run --rm app generate-dataset --output /tmp/p1_verify` exit 0 with clean workspace
-- [ ] **P1-7: Close Phase 1 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_1/implementation_plan.md`, `docs/phases/phase_1/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
+- [x] **P1-7: Close Phase 1 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_1/implementation_plan.md`, `docs/phases/phase_1/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
 
 ---
 
