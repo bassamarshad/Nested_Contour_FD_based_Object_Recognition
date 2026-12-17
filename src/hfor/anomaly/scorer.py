@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import time
+from collections.abc import Mapping
 from typing import Literal, TypeAlias
 
 import numpy as np
@@ -10,7 +12,11 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 
 from hfor.anomaly.matcher import MatcherConfig, identify_best_archetype, match_graph_to_archetype
-from hfor.extraction.pipeline import ExtractionConfig, extract_hierarchy_graph
+from hfor.extraction.pipeline import (
+    ExtractionConfig,
+    extract_all_hierarchy_graphs,
+    extract_hierarchy_graph,
+)
 from hfor.models.features import (
     compute_node_area,
     compute_symmetry_aware_procrustes_metrics,
@@ -32,6 +38,7 @@ from hfor.schema.graph import (
 )
 
 ShapeScorerMode: TypeAlias = Literal["consensus", "mahalanobis", "iforest", "ocsvm"]
+CompiledBankScorers: TypeAlias = dict[str, dict[str, SlotStatisticalScorer]]
 
 
 class ScoringConfig(BaseModel):
@@ -149,6 +156,17 @@ def _project_missing_slot_geometry(
     return (expected_center, bbox, contour)
 
 
+def compile_bank_scorers(bank: NominalReferenceBank) -> CompiledBankScorers:
+    """Pre-compile per-archetype, per-slot ``SlotStatisticalScorer`` objects once."""
+    return {
+        object_class: {
+            slot_id: SlotStatisticalScorer.from_parameters(slot.scorer_params)
+            for slot_id, slot in archetype.slots.items()
+        }
+        for object_class, archetype in bank.archetypes.items()
+    }
+
+
 def inspect_graph(
     graph: HierarchyGraph,
     bank: NominalReferenceBank,
@@ -156,6 +174,7 @@ def inspect_graph(
     object_class: str | None = None,
     matcher_config: MatcherConfig | None = None,
     scoring_config: ScoringConfig | None = None,
+    compiled_scorers: Mapping[str, Mapping[str, SlotStatisticalScorer]] | None = None,
 ) -> InspectionReport:
     """Match ``graph`` against ``bank``, score every node, and localize micro-anomalies."""
     cfg = scoring_config if scoring_config is not None else ScoringConfig()
@@ -171,10 +190,13 @@ def inspect_graph(
         _, match_result = identify_best_archetype(graph, bank, config=matcher_config)
         archetype = bank.get_archetype(match_result.object_class)
 
-    scorers: dict[str, SlotStatisticalScorer] = {
-        slot_id: SlotStatisticalScorer.from_parameters(slot.scorer_params)
-        for slot_id, slot in archetype.slots.items()
-    }
+    if compiled_scorers is not None and archetype.object_class in compiled_scorers:
+        scorers = compiled_scorers[archetype.object_class]
+    else:
+        scorers = {
+            slot_id: SlotStatisticalScorer.from_parameters(slot.scorer_params)
+            for slot_id, slot in archetype.slots.items()
+        }
 
     root_node = graph.get_node(graph.root_node_id)
     root_scale = math.sqrt(max(compute_node_area(root_node), 1e-6))
@@ -614,6 +636,7 @@ def inspect_image(
     extraction_config: ExtractionConfig | None = None,
     matcher_config: MatcherConfig | None = None,
     scoring_config: ScoringConfig | None = None,
+    compiled_scorers: Mapping[str, Mapping[str, SlotStatisticalScorer]] | None = None,
 ) -> InspectionReport:
     """Extract a ``HierarchyGraph`` from ``image`` and inspect it against ``bank``."""
     e_cfg = extraction_config if extraction_config is not None else bank.extraction_config
@@ -629,4 +652,140 @@ def inspect_image(
         object_class=object_class,
         matcher_config=matcher_config,
         scoring_config=scoring_config,
+        compiled_scorers=compiled_scorers,
     )
+
+
+def inspect_scene(
+    image: NDArray[np.uint8],
+    bank: NominalReferenceBank,
+    *,
+    source_image_id: str = "unknown",
+    object_class: str | None = None,
+    extraction_config: ExtractionConfig | None = None,
+    matcher_config: MatcherConfig | None = None,
+    scoring_config: ScoringConfig | None = None,
+    compiled_scorers: Mapping[str, Mapping[str, SlotStatisticalScorer]] | None = None,
+) -> list[InspectionReport]:
+    """Extract all valid contour trees from ``image`` and inspect each against ``bank``."""
+    e_cfg = extraction_config if extraction_config is not None else bank.extraction_config
+    graphs = extract_all_hierarchy_graphs(
+        image,
+        source_image_id=source_image_id,
+        object_class=object_class if object_class is not None else "unknown",
+        config=e_cfg,
+    )
+    return [
+        inspect_graph(
+            graph,
+            bank,
+            object_class=object_class,
+            matcher_config=matcher_config,
+            scoring_config=scoring_config,
+            compiled_scorers=compiled_scorers,
+        )
+        for graph in graphs
+    ]
+
+
+class BankInspector:
+    """Reusable inspector caching compiled per-slot statistical scorers for a bank."""
+
+    def __init__(
+        self,
+        bank: NominalReferenceBank,
+        *,
+        extraction_config: ExtractionConfig | None = None,
+        matcher_config: MatcherConfig | None = None,
+        scoring_config: ScoringConfig | None = None,
+    ) -> None:
+        self._bank = bank
+        self._extraction_config = (
+            extraction_config if extraction_config is not None else bank.extraction_config
+        )
+        self._matcher_config = matcher_config
+        self._scoring_config = scoring_config
+        t0 = time.perf_counter()
+        self._compiled_scorers = compile_bank_scorers(bank)
+        self._compile_time_ms = (time.perf_counter() - t0) * 1000.0
+
+    @property
+    def bank(self) -> NominalReferenceBank:
+        """Return the underlying immutable ``NominalReferenceBank``."""
+        return self._bank
+
+    @property
+    def compiled_scorers(self) -> CompiledBankScorers:
+        """Return the pre-compiled per-archetype, per-slot statistical scorers."""
+        return self._compiled_scorers
+
+    @property
+    def compile_time_ms(self) -> float:
+        """Return time spent compiling the reference bank scorers in milliseconds."""
+        return self._compile_time_ms
+
+    def inspect_graph(
+        self,
+        graph: HierarchyGraph,
+        *,
+        object_class: str | None = None,
+        matcher_config: MatcherConfig | None = None,
+        scoring_config: ScoringConfig | None = None,
+    ) -> InspectionReport:
+        """Inspect a pre-extracted ``HierarchyGraph`` using cached scorers."""
+        return inspect_graph(
+            graph,
+            self._bank,
+            object_class=object_class,
+            matcher_config=matcher_config if matcher_config is not None else self._matcher_config,
+            scoring_config=scoring_config if scoring_config is not None else self._scoring_config,
+            compiled_scorers=self._compiled_scorers,
+        )
+
+    def inspect_image(
+        self,
+        image: NDArray[np.uint8],
+        *,
+        source_image_id: str = "unknown",
+        object_class: str | None = None,
+        extraction_config: ExtractionConfig | None = None,
+        matcher_config: MatcherConfig | None = None,
+        scoring_config: ScoringConfig | None = None,
+    ) -> InspectionReport:
+        """Extract and inspect the primary object in ``image`` using cached scorers."""
+        return inspect_image(
+            image,
+            self._bank,
+            source_image_id=source_image_id,
+            object_class=object_class,
+            extraction_config=(
+                extraction_config if extraction_config is not None else self._extraction_config
+            ),
+            matcher_config=matcher_config if matcher_config is not None else self._matcher_config,
+            scoring_config=scoring_config if scoring_config is not None else self._scoring_config,
+            compiled_scorers=self._compiled_scorers,
+        )
+
+    def inspect_scene(
+        self,
+        image: NDArray[np.uint8],
+        *,
+        source_image_id: str = "unknown",
+        object_class: str | None = None,
+        extraction_config: ExtractionConfig | None = None,
+        matcher_config: MatcherConfig | None = None,
+        scoring_config: ScoringConfig | None = None,
+    ) -> list[InspectionReport]:
+        """Extract and inspect all objects in ``image`` using cached scorers."""
+        return inspect_scene(
+            image,
+            self._bank,
+            source_image_id=source_image_id,
+            object_class=object_class,
+            extraction_config=(
+                extraction_config if extraction_config is not None else self._extraction_config
+            ),
+            matcher_config=matcher_config if matcher_config is not None else self._matcher_config,
+            scoring_config=scoring_config if scoring_config is not None else self._scoring_config,
+            compiled_scorers=self._compiled_scorers,
+        )

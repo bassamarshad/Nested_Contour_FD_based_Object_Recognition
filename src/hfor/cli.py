@@ -18,6 +18,12 @@ from pydantic import BaseModel, ConfigDict
 
 from hfor import __version__
 from hfor.anomaly import inspect_image
+from hfor.benchmark import (
+    SyntheticBenchmarkConfig,
+    format_benchmark_markdown,
+    run_benchmark_suite,
+    save_benchmark_report,
+)
 from hfor.datasets import generate_dataset, load_image_file
 from hfor.descriptors import DescriptorConfig
 from hfor.extraction import (
@@ -420,3 +426,149 @@ def inspect_cmd(
     typer.echo(json.dumps(summary, indent=2))
     if fail_on_anomaly and report.is_anomalous:
         raise typer.Exit(code=2)
+
+
+def _resolve_benchmark_mode(mode: str) -> Literal["synthetic", "data", "all"]:
+    """Validate and narrow CLI benchmark mode string."""
+    if mode == "synthetic":
+        return "synthetic"
+    if mode == "data":
+        return "data"
+    if mode == "all":
+        return "all"
+    msg = f"Unsupported --mode '{mode}'. Expected one of: synthetic, data, all."
+    raise typer.BadParameter(msg, param_hint="--mode")
+
+
+@app.command(name="benchmark")
+def benchmark_cmd(
+    mode: Annotated[
+        str,
+        typer.Option("--mode", "-m", help="Benchmark mode (synthetic, data, all)."),
+    ] = "synthetic",
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", "-d", help="Mounted fixture directory (e.g. /data)."),
+    ] = None,
+    bank_path: Annotated[
+        Path | None,
+        typer.Option("--bank", "-b", help="Optional NominalReferenceBank JSON path."),
+    ] = None,
+    output_json: Annotated[
+        Path | None,
+        typer.Option("--output-json", "-o", help="Optional path to write BenchmarkReport JSON."),
+    ] = None,
+    output_md: Annotated[
+        Path | None,
+        typer.Option("--output-md", help="Optional path to write Markdown summary."),
+    ] = None,
+    train_seed: Annotated[
+        int,
+        typer.Option("--train-seed", help="Training seed for default synthetic bank."),
+    ] = 42,
+    eval_seed: Annotated[
+        int,
+        typer.Option("--eval-seed", help="Disjoint evaluation seed for synthetic split."),
+    ] = 1042,
+    nominal_per_archetype: Annotated[
+        int,
+        typer.Option("--nominal-per-archetype", min=1, max=20, help="Eval nominal samples/class."),
+    ] = 4,
+    anomalies_per_type: Annotated[
+        int,
+        typer.Option("--anomalies-per-type", min=1, max=10, help="Eval anomalies/type/class."),
+    ] = 1,
+    include_multi_object: Annotated[
+        bool,
+        typer.Option(
+            "--include-multi-object/--no-multi-object",
+            help="Include multi-object scene inspection benchmark.",
+        ),
+    ] = True,
+    include_overlay: Annotated[
+        bool,
+        typer.Option(
+            "--include-overlay/--no-overlay",
+            help="Measure overlay rendering latency during synthetic benchmark.",
+        ),
+    ] = True,
+) -> None:
+    """Run offline CPU accuracy, localization, and latency benchmarks."""
+    resolved_mode = _resolve_benchmark_mode(mode)
+    run_syn = resolved_mode in ("synthetic", "all")
+    run_data = resolved_mode in ("data", "all")
+
+    if run_data and data_dir is None:
+        msg = "--data-dir is required when --mode is 'data' or 'all'."
+        raise typer.BadParameter(msg, param_hint="--data-dir")
+    if run_syn and train_seed == eval_seed:
+        msg = "--train-seed and --eval-seed must differ for disjoint synthetic evaluation."
+        raise typer.BadParameter(msg, param_hint="--eval-seed")
+
+    loaded_bank = load_reference_bank(bank_path) if bank_path is not None else None
+    syn_cfg = (
+        SyntheticBenchmarkConfig(
+            train_seed=train_seed,
+            eval_seed=eval_seed,
+            eval_nominal_per_archetype=nominal_per_archetype,
+            eval_anomalies_per_type=anomalies_per_type,
+            include_overlay=include_overlay,
+        )
+        if run_syn
+        else None
+    )
+
+    report = run_benchmark_suite(
+        run_synthetic=run_syn,
+        run_multi_object=include_multi_object and run_syn,
+        synthetic_config=syn_cfg,
+        data_dir=data_dir if run_data else None,
+        bank=loaded_bank,
+    )
+
+    if output_json is not None:
+        save_benchmark_report(report, output_json)
+    if output_md is not None:
+        output_md.parent.mkdir(parents=True, exist_ok=True)
+        output_md.write_text(format_benchmark_markdown(report) + "\n", encoding="utf-8")
+
+    summary: dict[str, object] = {
+        "status": "ok",
+        "mode": resolved_mode,
+        "output_json": str(output_json) if output_json is not None else None,
+        "output_md": str(output_md) if output_md is not None else None,
+    }
+    if report.synthetic is not None:
+        syn = report.synthetic
+        summary["synthetic"] = {
+            "nominal_samples": syn.nominal_sample_count,
+            "anomalous_samples": syn.anomalous_sample_count,
+            "true_positive_rate": round(syn.true_positive_rate, 4),
+            "false_positive_rate": round(syn.false_positive_rate, 4),
+            "f1_score": round(syn.f1_score, 4),
+            "archetype_accuracy": round(syn.archetype_accuracy, 4),
+            "warm_mean_ms": round(syn.latency.total_warm.mean_ms, 3),
+            "cold_mean_ms": round(syn.latency.cold_sample_mean_ms, 3),
+            "warm_speedup_factor": round(syn.latency.warm_speedup_factor, 2),
+            "throughput_fps": round(syn.latency.throughput_fps, 2),
+        }
+    if report.multi_object is not None:
+        mo = report.multi_object
+        summary["multi_object"] = {
+            "scene_count": mo.scene_count,
+            "count_accuracy": round(mo.count_accuracy, 4),
+            "class_accuracy": round(mo.class_accuracy, 4),
+            "anomaly_detection_accuracy": round(mo.anomaly_detection_accuracy, 4),
+            "scene_mean_ms": round(mo.scene_latency.mean_ms, 3),
+        }
+    if report.data_dir is not None:
+        dd = report.data_dir
+        summary["data_dir"] = {
+            "mode": dd.mode,
+            "sample_count": dd.sample_count,
+            "anomalous_predicted_count": dd.anomalous_predicted_count,
+            "archetype_accuracy": dd.archetype_accuracy,
+            "detection_accuracy": dd.detection_accuracy,
+            "mean_ms": round(dd.latency.mean_ms, 3),
+        }
+    typer.echo(json.dumps(summary, indent=2))
