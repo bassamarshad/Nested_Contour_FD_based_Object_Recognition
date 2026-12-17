@@ -26,7 +26,7 @@
 - [x] **P0-3: Create `pyproject.toml`, `README.md`, `Dockerfile`, `docker-compose.yml`, and `Makefile`** | Agent: Main | Model: Tier 2 | Files: `pyproject.toml`, `README.md`, `Dockerfile`, `docker-compose.yml`, `Makefile` | Verify: `docker compose build dev app` exits 0
 - [x] **P0-4: Implement `hfor` package scaffold (`__init__.py`, `cli.py`) and smoke tests (`test_smoke.py`)** | Agent: Main | Model: Tier 2 | Files: `src/hfor/__init__.py`, `src/hfor/cli.py`, `tests/test_smoke.py` | Verify: `docker compose run --rm lint` & `docker compose run --rm test` exit 0
 - [x] **P0-5: Verify runtime container health check & commit Milestone 2** | Agent: Main | Model: Tier 2 | Files: `src/hfor/cli.py`, `tests/test_smoke.py` | Verify: `docker compose run --rm app health` outputs `"status": "ok"` & `"retr_tree_ok": true`
-- [ ] **P0-6: Close Phase 0 (`master_plan.md`, `implementation_plan.md`, `status.md`) & commit Milestone 3** | Agent: Main | Model: Tier 1 | Files: `docs/master_plan.md`, `docs/phases/phase_0/implementation_plan.md`, `docs/phases/phase_0/status.md` | Verify: `git status` clean
+- [x] **P0-6: Close Phase 0 (`master_plan.md`, `implementation_plan.md`, `status.md`) & commit Milestone 3** | Agent: Main | Model: Tier 1 | Files: `docs/master_plan.md`, `docs/phases/phase_0/implementation_plan.md`, `docs/phases/phase_0/status.md` | Verify: `git status` clean
 - [ ] **P0-7: Push `firstpass` branch to `origin`** | Agent: Main | Model: Tier 2 | Files: remote `origin/firstpass` | Verify: `git push -u origin firstpass` exits 0
 
 ---
