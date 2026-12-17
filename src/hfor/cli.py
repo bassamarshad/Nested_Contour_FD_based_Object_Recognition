@@ -17,8 +17,16 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 
 from hfor import __version__
-from hfor.datasets import generate_dataset
-from hfor.schema import SCHEMA_VERSION, export_json_schema
+from hfor.datasets import generate_dataset, load_image_file
+from hfor.descriptors import DescriptorConfig
+from hfor.extraction import (
+    ContourTreeConfig,
+    ExtractionConfig,
+    PreprocessConfig,
+    ThresholdMethod,
+    extract_hierarchy_graph,
+)
+from hfor.schema import SCHEMA_VERSION, export_json_schema, save_graph
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -180,3 +188,82 @@ def generate_dataset_cmd(
         "anomaly_count": manifest.anomaly_count,
     }
     typer.echo(json.dumps(summary, indent=2))
+
+
+def _resolve_threshold_method(method: str) -> ThresholdMethod:
+    """Validate and narrow CLI thresholding method string into ``ThresholdMethod``."""
+    if method == "otsu":
+        return "otsu"
+    if method == "adaptive":
+        return "adaptive"
+    if method == "fixed":
+        return "fixed"
+    if method == "canny":
+        return "canny"
+    msg = f"Unsupported --method '{method}'. Expected one of: otsu, adaptive, fixed, canny."
+    raise typer.BadParameter(msg, param_hint="--method")
+
+
+@app.command(name="extract")
+def extract_cmd(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", "-i", help="Input grayscale or color image path."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional path to write HierarchyGraph JSON."),
+    ] = None,
+    method: Annotated[
+        str,
+        typer.Option("--method", help="Segmentation method (otsu, adaptive, fixed, canny)."),
+    ] = "otsu",
+    harmonics: Annotated[
+        int,
+        typer.Option("--harmonics", min=2, max=64, help="EFD and Persoon-Fu harmonics count."),
+    ] = 10,
+    concentric_filter: Annotated[
+        bool,
+        typer.Option(
+            "--concentric-filter/--no-concentric-filter",
+            help="Collapse concentric duplicate border contours.",
+        ),
+    ] = True,
+    object_class: Annotated[
+        str,
+        typer.Option("--object-class", help="Optional object class label stored on the graph."),
+    ] = "unknown",
+) -> None:
+    """Extract a pose-canonicalized HierarchyGraph and descriptors from an image."""
+    resolved_method = _resolve_threshold_method(method)
+    image = load_image_file(input_path)
+    resample_points = max(128, 2 * harmonics + 16)
+    cfg = ExtractionConfig(
+        preprocess=PreprocessConfig(method=resolved_method),
+        tree_filter=ContourTreeConfig(concentric_filter_enabled=concentric_filter),
+        descriptors=DescriptorConfig(
+            efd_harmonics=harmonics,
+            persoon_fu_harmonics=harmonics,
+            resample_points=resample_points,
+        ),
+    )
+    graph = extract_hierarchy_graph(
+        image,
+        source_image_id=input_path.stem,
+        object_class=object_class,
+        config=cfg,
+    )
+    if output is not None:
+        save_graph(graph, output)
+        summary = {
+            "status": "ok",
+            "graph_id": graph.graph_id,
+            "output_path": str(output),
+            "node_count": len(graph.nodes),
+            "max_depth": graph.max_depth,
+            "preprocess_method": graph.metadata.get("preprocess_method"),
+            "collapsed_concentric_count": graph.metadata.get("collapsed_concentric_count"),
+        }
+        typer.echo(json.dumps(summary, indent=2))
+        return
+    typer.echo(graph.model_dump_json(indent=2))
