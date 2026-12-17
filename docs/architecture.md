@@ -28,7 +28,8 @@ src/hfor/
 ├── extraction/          # Phase 2: Preprocessing, RETR_TREE builder, concentric filtering, canonicalization
 ├── descriptors/         # Phase 2: Vectorized Elliptic FD, Persoon-Fu FD, geometric & Procrustes invariants
 ├── models/              # Phase 3: Nominal reference bank & statistical scorers (Mahalanobis, IForest, OCSVM)
-├── anomaly/             # Phase 3: Hierarchical slot matcher & structural/geometric delta scoring
+├── anomaly/             # Phase 3-4: Hierarchical slot matcher, structural/geometric delta scoring & BankInspector
+├── benchmark/           # Phase 4: Offline synthetic, multi-object & /data benchmark suite
 └── viz/                 # Phase 3: Annotated bounding-box, contour, and anomaly reason overlays
 ```
 
@@ -40,7 +41,8 @@ src/hfor/
 2. **Pass 1 / Pass 2 Schema Continuity**: The canonical JSON/graph schema defined in Phase 1 includes extensible node payload slots (`descriptor_vector`, `statistical_scores`, `anomaly_flags`, and optional Pass 2 `embedding_ref` / `jepa_residual` metadata) so `secondpass` can plug directly into downstream consumers and evaluation harnesses.
 3. **Offline Reproducibility**: Tests and CI checks MUST NOT depend on legacy `master` assets or external downloads. All unit/integration tests use deterministic synthetic fixtures generated in-memory or mounted at `/data` via Docker volumes.
 4. **Docker-First Isolation**:
-   - Multi-stage `Dockerfile`: `base` (Python 3.11 slim + minimal OpenCV runtime shared libs, non-root `appuser`), `dev` (editable install + `pytest`, `ruff`, `mypy`), `runtime` (minimal install, `ENTRYPOINT ["hfor"]`).
+   - Multi-stage `Dockerfile`: `base` (Python 3.11 slim + minimal OpenCV runtime shared libs, non-root `appuser`, pre-created `/data`), `dev` (editable install + `pytest`, `ruff`, `mypy`), `builder` (wheel builder), `runtime` (wheel-installed site-packages, `HOME=/tmp`, `HEALTHCHECK`, `ENTRYPOINT ["hfor"]`).
+   - `docker-compose.yml` hardens `app` with `read_only: true`, `/tmp` `tmpfs` (`noexec,nosuid`), `cap_drop: [ALL]`, and `no-new-privileges:true`.
    - Tool caches (`.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.coverage`) are routed to `/tmp` inside containers to keep bind-mounted workspaces clean and avoid UID permission conflicts.
 5. **Strict Static Guarantees**: `mypy --strict` and `ruff check` + `ruff format --check` must pass with zero warnings across `src/` and `tests/`.
 
@@ -116,3 +118,16 @@ src/hfor/
 3. **Visualization Overlays & CLI (`src/hfor/viz/`, `src/hfor/cli.py`)**:
    - **Overlay Renderer (`overlay.py`)**: `render_anomaly_overlay` and `save_overlay_image` draw nominal outlines, severity/category alpha-highlighted contours and bounding boxes, dashed expected contours/bboxes for `MISSING_CHILD`, expected-to-observed arrows for `SPATIAL_DRIFT`, clipped callout badges, and a top `PASS` / `ANOMALY` status banner.
    - **CLI Commands (`cli.py`)**: `hfor train-bank` fits and persists a `NominalReferenceBank` from a dataset directory; `hfor inspect` runs end-to-end recognition, scoring, graph/report JSON export, PNG overlay rendering, and optional `--fail-on-anomaly` exit code `2`.
+
+---
+
+## 9. Phase 4 Resolved Benchmarking, Caching & Hardened Runtime Contracts
+
+1. **Cached Inspection & Multi-Object Scenes (`src/hfor/anomaly/scorer.py`)**:
+   - `compile_bank_scorers` and `BankInspector` pre-compile per-archetype, per-slot `SlotStatisticalScorer` estimators once per `NominalReferenceBank` while preserving bit-for-bit identical `InspectionReport` outputs and pure-JSON bank immutability.
+   - `inspect_scene` and `BankInspector.inspect_scene` inspect multi-object scenes built on `extract_all_hierarchy_graphs`.
+2. **Offline Benchmarking Suite (`src/hfor/benchmark/`, `src/hfor/cli.py`)**:
+   - `run_synthetic_benchmark` (disjoint `train_seed != eval_seed`), `run_multi_object_benchmark`, and `run_data_dir_benchmark` (`manifest` and `raw_images` modes on `/data:ro` mounts) emit immutable `BenchmarkReport` JSON and Markdown summaries via `hfor benchmark`.
+3. **Hardened Runtime & Cross-Host Verification (`Dockerfile`, `docker-compose.yml`, `Makefile`)**:
+   - Wheel-installed `runtime` container runs under `read_only: true`, `/tmp` `tmpfs` (`rw,noexec,nosuid`), `cap_drop: [ALL]`, `no-new-privileges:true`, `HOME=/tmp`, and `HEALTHCHECK`, verified identically on WSL2 (`12 vCPU`) and Pop!_OS (`bsa@192.168.1.181`, `24 vCPU`, `RTX 4070` / `nvidia-container-runtime` ready for `secondpass`).
+   - Full baseline metrics and Pass 2 continuity guidance recorded in [secondpass_handoff.md](research/secondpass_handoff.md).
