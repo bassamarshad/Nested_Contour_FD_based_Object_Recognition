@@ -45,7 +45,7 @@
 - [x] **P2-4: Add `hfor extract` CLI command & update top-level exports** | Agent: Main | Model: Tier 2 | Files: `src/hfor/cli.py`, `src/hfor/__init__.py` | Verify: `docker compose run --rm lint`
 - [x] **P2-5: Write descriptor invariance, concentric filtering, canonicalization, full-dataset extraction & CLI test suites** | Agent: Main | Model: Tier 2 | Files: `tests/test_descriptors.py`, `tests/test_extraction.py`, `tests/test_smoke.py` | Verify: `docker compose run --rm lint && docker compose run --rm test`
 - [x] **P2-6: Rebuild Docker images, verify runtime `hfor extract` end-to-end & commit Milestone 2** | Agent: Main | Model: Tier 2 | Files: `hfor-dev:local`, `hfor-runtime:local` | Verify: `docker compose build dev app` & runtime `hfor generate-dataset` -> `hfor extract` pipeline exits 0 with clean workspace
-- [ ] **P2-7: Close Phase 2 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_2/implementation_plan.md`, `docs/phases/phase_2/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
+- [x] **P2-7: Close Phase 2 (`architecture.md`, `master_plan.md`, `implementation_plan.md`, `status.md`), commit & push `firstpass`** | Agent: Main | Model: Tier 1 | Files: `docs/architecture.md`, `docs/master_plan.md`, `docs/phases/phase_2/implementation_plan.md`, `docs/phases/phase_2/status.md` | Verify: `git status -sb` clean, `docker compose run --rm lint`, `docker compose run --rm test`, `git push origin firstpass` exit 0
 
 ---
 
