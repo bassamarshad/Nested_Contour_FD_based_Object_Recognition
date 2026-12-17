@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import cv2
 import numpy as np
@@ -15,6 +17,8 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 
 from hfor import __version__
+from hfor.datasets import generate_dataset
+from hfor.schema import SCHEMA_VERSION, export_json_schema
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -105,3 +109,74 @@ def health() -> None:
     report = run_health_check()
     typer.echo(report.model_dump_json(indent=2))
     raise typer.Exit(code=0 if report.status == "ok" else 1)
+
+
+@app.command(name="schema")
+def schema_cmd(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional path to write JSON Schema."),
+    ] = None,
+) -> None:
+    """Emit the canonical HierarchyGraph JSON Schema."""
+    payload = json.dumps(export_json_schema(), indent=2, sort_keys=True) + "\n"
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(payload, encoding="utf-8")
+        typer.echo(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "schema_version": SCHEMA_VERSION,
+                    "output_path": str(output),
+                },
+                indent=2,
+            )
+        )
+        return
+    typer.echo(payload, nl=False)
+
+
+@app.command(name="generate-dataset")
+def generate_dataset_cmd(
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Directory where dataset files will be written."),
+    ],
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Base deterministic RNG seed."),
+    ] = 42,
+    golden_per_archetype: Annotated[
+        int,
+        typer.Option(min=1, help="Number of clean golden samples per archetype."),
+    ] = 3,
+    nominal_per_archetype: Annotated[
+        int,
+        typer.Option(min=0, help="Number of nominal jittered samples per archetype."),
+    ] = 2,
+    anomalies_per_type: Annotated[
+        int,
+        typer.Option(min=0, help="Number of samples per anomaly type and archetype."),
+    ] = 1,
+) -> None:
+    """Generate a deterministic synthetic golden and micro-anomaly dataset."""
+    manifest, _ = generate_dataset(
+        output_dir=output,
+        base_seed=seed,
+        golden_per_archetype=golden_per_archetype,
+        nominal_per_archetype=nominal_per_archetype,
+        anomalies_per_type=anomalies_per_type,
+    )
+    summary = {
+        "dataset_name": manifest.dataset_name,
+        "schema_version": manifest.schema_version,
+        "output_dir": str(output),
+        "manifest_path": str(output / "manifest.json"),
+        "base_seed": manifest.base_seed,
+        "sample_count": manifest.sample_count,
+        "golden_count": manifest.golden_count,
+        "nominal_val_count": manifest.nominal_val_count,
+        "anomaly_count": manifest.anomaly_count,
+    }
+    typer.echo(json.dumps(summary, indent=2))
