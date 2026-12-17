@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hfor"
+version = "0.1.0"
+description = "Hierarchical Feature Object Recognition and Micro-Anomaly Localization (Pass 1)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "opencv-python-headless>=4.10.0,<5.0.0",
+    "numpy>=1.26.0,<3.0.0",
+    "scipy>=1.13.0,<2.0.0",
+    "scikit-learn>=1.5.0,<2.0.0",
+    "pydantic>=2.7.0,<3.0.0",
+    "typer>=0.12.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0,<9.0.0",
+    "pytest-cov>=5.0.0,<6.0.0",
+    "ruff>=0.5.0,<1.0.0",
+    "mypy>=1.10.0,<2.0.0",
+]
+
+[project.scripts]
+hfor = "hfor.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+hfor = ["py.typed"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+cache-dir = "/tmp/.ruff_cache"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "N", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+cache_dir = "/tmp/.mypy_cache"
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["scipy", "sklearn"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+cache_dir = "/tmp/.pytest_cache"
+addopts = ["-q", "--strict-markers"]
