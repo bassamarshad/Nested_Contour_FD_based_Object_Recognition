@@ -23,17 +23,17 @@ flowchart LR
 
 ## 2. Package Layout (`src/hfor/`)
 
-Phase 0 establishes the shared schema, device/runtime diagnostics, and CLI entrypoint; Phase 1 delivers the rich textured/cluttered RGB synthetic dataset & anomaly suite; Phases 2–4 populate the remaining modules:
+Phase 0 establishes the shared schema, device/runtime diagnostics, and CLI entrypoint; Phase 1 delivers the rich textured/cluttered RGB synthetic dataset & anomaly suite; Phase 2 delivers neural parent/child localization, canonicalization, and multi-scale patch tiling; Phases 3–4 populate the remaining modules:
 
 ```text
 src/hfor/
 ├── __init__.py          # Package metadata (v0.2.0) & public exports
 ├── py.typed             # PEP 561 typed package marker
 ├── runtime.py           # Phase 0: CUDA/CPU device detection, PyTorch, FAISS & schema smoke checks
-├── cli.py               # Phase 0/1: Typer CLI (`version`, `health`, `schema`, `dataset generate/inspect`)
+├── cli.py               # Phase 0/1/2: Typer CLI (`version`, `health`, `schema`, `dataset`, `localize`)
 ├── schema/              # Shared v1.0.0: Canonical Pydantic parent-child graph & dataset contracts
 ├── datasets/            # Phase 1: Textured/cluttered RGB synthetic, multi-object & appearance/JEPA datasets
-├── localization/        # Phase 2 (planned): Neural parent/child detection, masks, pose canonicalization & tiling
+├── localization/        # Phase 2: Neural parent/child detection, masks, pose canonicalization & tiling
 ├── embeddings/          # Phase 3 (planned): Dense DINOv2 feature extraction & EmbeddingRef builders
 ├── memory_bank/         # Phase 3 (planned): Per-slot FAISS nominal memory bank & S_mem scoring
 ├── jepa/                # Phase 4 (planned): PyTorch JEPA predictor, training loop & JepaResidual scoring
@@ -93,3 +93,18 @@ src/hfor/
    - `generate_sample` spawns independent child RNG streams (`pose`, `background`, `texture`, `defect`, `camera`) so `APPEARANCE_DEFECT` samples preserve exact node geometry and pixel identity outside the target node mask relative to their nominal counterparts.
 3. **Read-Only `/data:ro` Dataset Validation**:
    - `hfor dataset inspect` (`summarize_dataset`) verifies `manifest.json`, `SampleRecord`, `HierarchyGraph` equality, and RGB image dimensions with zero disk writes, verified inside the hardened `app` container (`read_only: true`, `/data:ro`, `cap_drop: [ALL]`).
+
+---
+
+## 7. Phase 2 Resolved Defaults & Decisions
+
+1. **Headless OpenCV & Ultralytics Isolation in Docker**:
+   - Added `transformers>=4.48.0,<6.0.0` (`5.27.1`) and `ultralytics>=8.3.0,<9.0.0` (`8.4.248`) to `Dockerfile` and `pyproject.toml`, followed by an explicit uninstall of `opencv-python` (if pulled transitively) and `--force-reinstall --no-deps` of `opencv-python-headless` (`4.14.0`) so `libGL.so.1` errors never occur on `python:3.11-slim`.
+   - `YOLO_CONFIG_DIR=/tmp/.config/Ultralytics` and `MPLCONFIGDIR=/tmp/.config/matplotlib` are set in both `dev` and `runtime` stages, and `hfor health` resolves `transformers_version` and `ultralytics_version` via `importlib.metadata.version(...)` to avoid stdout settings-banner pollution.
+2. **Pluggable 4-Backend `HierarchicalLocalizer` (`src/hfor/localization/`)**:
+   - `neural_fpn` (`HierarchicalMaskNet`): compact pure-PyTorch Encoder-FPN predicting 4 structural channels (`parent_fg`, `depth1_cutout`, `depth2_emblem`, `boundary_edge`, where channel 3 isolates `depth == 0` outer perimeters so nested child boundaries never carve parent masks) plus archetype classification (`233.28 MB` peak VRAM on CUDA).
+   - `gdino_sam2` and `yolo_sam2`: lazy-loading Hugging Face (`IDEA-Research/grounding-dino-tiny` + `facebook/sam2.1-hiera-tiny`) and Ultralytics (`YOLO` + optional `SAM`) adapters defaulting to `local_files_only=True` under `/models:ro` with injectable test callables for deterministic offline CPU unit tests.
+   - `oracle`: wraps ground-truth `HierarchyGraph` polygons (`graph.object_class` for root regions) for invariant and Phase 3/4 ablation testing.
+3. **Invertible Canonicalization & Multi-Scale Parent-Masked Tiling**:
+   - `CanonicalFrameTransform` stores exact analytical `forward_matrix` / `inverse_matrix` (`< 1e-6` px round-trip error) alongside `project_canonical_heatmap_to_image` for Phase 4 spatial residual projection.
+   - `extract_multiscale_tiles` slides multi-scale windows strictly over the canonical parent mask, recording parent-normalized `relative_center` ($\Delta p$), overlapping child `node_id`s, and inverse-projected `image_quad` / `image_bbox` coordinates.
