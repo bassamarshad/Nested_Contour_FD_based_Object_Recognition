@@ -23,16 +23,16 @@ flowchart LR
 
 ## 2. Package Layout (`src/hfor/`)
 
-Phase 0 establishes the shared schema, device/runtime diagnostics, and CLI entrypoint; Phases 1–4 populate the remaining modules:
+Phase 0 establishes the shared schema, device/runtime diagnostics, and CLI entrypoint; Phase 1 delivers the rich textured/cluttered RGB synthetic dataset & anomaly suite; Phases 2–4 populate the remaining modules:
 
 ```text
 src/hfor/
 ├── __init__.py          # Package metadata (v0.2.0) & public exports
 ├── py.typed             # PEP 561 typed package marker
 ├── runtime.py           # Phase 0: CUDA/CPU device detection, PyTorch, FAISS & schema smoke checks
-├── cli.py               # Phase 0: Typer CLI (`hfor version`, `hfor health`, `hfor schema`)
+├── cli.py               # Phase 0/1: Typer CLI (`version`, `health`, `schema`, `dataset generate/inspect`)
 ├── schema/              # Shared v1.0.0: Canonical Pydantic parent-child graph & dataset contracts
-├── datasets/            # Phase 1 (planned): Textured/cluttered synthetic & appearance/JEPA anomaly datasets
+├── datasets/            # Phase 1: Textured/cluttered RGB synthetic, multi-object & appearance/JEPA datasets
 ├── localization/        # Phase 2 (planned): Neural parent/child detection, masks, pose canonicalization & tiling
 ├── embeddings/          # Phase 3 (planned): Dense DINOv2 feature extraction & EmbeddingRef builders
 ├── memory_bank/         # Phase 3 (planned): Per-slot FAISS nominal memory bank & S_mem scoring
@@ -82,3 +82,14 @@ src/hfor/
 5. **Static Tooling & Verified Dependency Versions**:
    - `pyproject.toml` configures `mypy --strict` with `ignore_missing_imports = true` strictly for `["faiss", "timm", "torchvision"]`, and `src/hfor/cli.py` uses `typing.Annotated[..., typer.Option(...)]` to satisfy Ruff `B008`.
    - Verified baseline stack: Python `3.11.18`, PyTorch `2.16.0+cpu` / `2.14.1+cu126`, TorchVision `0.29.2+cpu` / `0.29.1+cu126`, `timm` `1.0.32`, `faiss-cpu` `1.16.1`, NumPy `2.4.6`, OpenCV `4.14.0`, Pydantic `2.14.4`.
+
+---
+
+## 6. Phase 1 Resolved Defaults & Decisions
+
+1. **RGB Internal Convention & OpenCV Boundary Conversion**:
+   - `src/hfor/datasets/` generates and processes `(H, W, 3)` `uint8` images strictly in **RGB** order; `cv2.cvtColor(..., cv2.COLOR_RGB2BGR)` / `cv2.COLOR_BGR2RGB` is isolated to `write_dataset_to_disk` and `load_image_file`.
+2. **Independent RNG Stream Seeding (`SeedSequence`)**:
+   - `generate_sample` spawns independent child RNG streams (`pose`, `background`, `texture`, `defect`, `camera`) so `APPEARANCE_DEFECT` samples preserve exact node geometry and pixel identity outside the target node mask relative to their nominal counterparts.
+3. **Read-Only `/data:ro` Dataset Validation**:
+   - `hfor dataset inspect` (`summarize_dataset`) verifies `manifest.json`, `SampleRecord`, `HierarchyGraph` equality, and RGB image dimensions with zero disk writes, verified inside the hardened `app` container (`read_only: true`, `/data:ro`, `cap_drop: [ALL]`).
