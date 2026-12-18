@@ -34,8 +34,9 @@ verify-hardened:
 	rm -rf /tmp/hfor_vh_data /tmp/hfor_vh_models && mkdir -p /tmp/hfor_vh_data /tmp/hfor_vh_models
 	docker compose run --rm -v /tmp/hfor_vh_data:/out dev hfor dataset generate --output-dir /out --image-size 256 --golden 1 --nominal 1 --anomalies 1 --include-pass1 >/dev/null
 	docker compose run --rm -v /tmp/hfor_vh_data:/data:ro app dataset inspect --dataset-dir /data --verify-files >/dev/null
-	docker compose run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/out dev hfor localize train-fpn --dataset-dir /data --output-dir /out --epochs 1 --image-size 128 --base-channels 16 >/dev/null
-	docker compose run --rm --entrypoint sh -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models:ro app -c 'FIRST_IMG=$$(ls /data/images/*.png | head -n 1) && hfor localize run --image "$$FIRST_IMG" --backend neural_fpn --weights /models/fpn_localizer.pt --output-dir /tmp/vh_loc_out >/dev/null && test -d /tmp/vh_loc_out'
+	docker compose run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/out dev hfor localize train-fpn --dataset-dir /data --output-dir /out --epochs 12 --image-size 128 --base-channels 16 >/dev/null
+	docker compose run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models dev hfor bank build --dataset-dir /data --output-dir /models/bank --backend neural_fpn --fpn-weights /models/fpn_localizer.pt --canvas-size 128 --tile-scales 32,64 >/dev/null
+	docker compose run --rm --entrypoint sh -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models:ro app -c 'FIRST_IMG=$$(ls /data/images/*.png | head -n 1) && hfor localize run --image "$$FIRST_IMG" --backend neural_fpn --weights /models/fpn_localizer.pt --output-dir /tmp/vh_loc_out >/dev/null && test -d /tmp/vh_loc_out && hfor bank score --bank-dir /models/bank --image "$$FIRST_IMG" --backend neural_fpn --fpn-weights /models/fpn_localizer.pt --output-dir /tmp/vh_bank_out >/dev/null && test -s /tmp/vh_bank_out/score_summary.json'
 	rm -rf /tmp/hfor_vh_data /tmp/hfor_vh_models
 
 shell:
@@ -68,8 +69,9 @@ verify-hardened-gpu:
 	rm -rf /tmp/hfor_vh_data /tmp/hfor_vh_models && mkdir -p /tmp/hfor_vh_data /tmp/hfor_vh_models
 	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/out dev hfor dataset generate --output-dir /out --image-size 256 --golden 1 --nominal 1 --anomalies 1 --include-pass1 >/dev/null
 	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/data:ro app dataset inspect --dataset-dir /data --verify-files >/dev/null
-	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/out dev hfor localize train-fpn --dataset-dir /data --output-dir /out --epochs 1 --image-size 128 --base-channels 16 >/dev/null
-	$(COMPOSE_GPU) run --rm --entrypoint sh -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models:ro app -c 'FIRST_IMG=$$(ls /data/images/*.png | head -n 1) && hfor localize run --image "$$FIRST_IMG" --backend neural_fpn --weights /models/fpn_localizer.pt --output-dir /tmp/vh_loc_out >/dev/null && test -d /tmp/vh_loc_out'
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/out dev hfor localize train-fpn --dataset-dir /data --output-dir /out --epochs 12 --image-size 128 --base-channels 16 >/dev/null
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models dev hfor bank build --dataset-dir /data --output-dir /models/bank --backend neural_fpn --fpn-weights /models/fpn_localizer.pt --canvas-size 128 --tile-scales 32,64 >/dev/null
+	$(COMPOSE_GPU) run --rm --entrypoint sh -v /tmp/hfor_vh_data:/data:ro -v /tmp/hfor_vh_models:/models:ro app -c 'FIRST_IMG=$$(ls /data/images/*.png | head -n 1) && hfor localize run --image "$$FIRST_IMG" --backend neural_fpn --weights /models/fpn_localizer.pt --output-dir /tmp/vh_loc_out >/dev/null && test -d /tmp/vh_loc_out && hfor bank score --bank-dir /models/bank --image "$$FIRST_IMG" --backend neural_fpn --fpn-weights /models/fpn_localizer.pt --output-dir /tmp/vh_bank_out >/dev/null && test -s /tmp/vh_bank_out/score_summary.json'
 	rm -rf /tmp/hfor_vh_data /tmp/hfor_vh_models
 
 shell-gpu:
