@@ -79,3 +79,6 @@ src/hfor/
 4. **Clean Orphan Branch Governance**:
    - `secondpass` carries zero files from `master` or `core`, importing only `AGENTS.md`, `docs/research/{modernization_blueprint,secondpass_handoff}.md`, and `src/hfor/schema/{__init__,graph,dataset}.py` from `firstpass`.
    - Local untracked `dev_12_17_2026/` and remote untracked `Nested_FD_python_impl/` are preserved untouched.
+5. **Static Tooling & Verified Dependency Versions**:
+   - `pyproject.toml` configures `mypy --strict` with `ignore_missing_imports = true` strictly for `["faiss", "timm", "torchvision"]`, and `src/hfor/cli.py` uses `typing.Annotated[..., typer.Option(...)]` to satisfy Ruff `B008`.
+   - Verified baseline stack: Python `3.11.18`, PyTorch `2.16.0+cpu` / `2.14.1+cu126`, TorchVision `0.29.2+cpu` / `0.29.1+cu126`, `timm` `1.0.32`, `faiss-cpu` `1.16.1`, NumPy `2.4.6`, OpenCV `4.14.0`, Pydantic `2.14.4`.

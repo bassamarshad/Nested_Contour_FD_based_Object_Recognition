@@ -15,8 +15,8 @@ Bootstrap the clean orphan `secondpass` branch (Pass 2) with zero files imported
 - [x] `P0-T3` Author `pyproject.toml`, dual CPU/GPU multi-stage `Dockerfile`, `docker-compose.yml`, `docker-compose.gpu.yml`, and `Makefile` | Agent: Main | Model: Tier 2 | Files: `pyproject.toml`, `Dockerfile`, `docker-compose*.yml`, `Makefile` | Verify: `make build`
 - [x] `P0-T4` Implement `src/hfor/{__init__.py,py.typed,runtime.py,cli.py}` and `tests/{test_smoke.py,test_schema.py}` | Agent: Main | Model: Tier 2 | Files: `src/hfor/*`, `tests/*` | Verify: `make lint && make test`
 - [x] `P0-T5` Verify local WSL2 CPU Docker build, lint (`ruff` + `mypy --strict`), pytest, `health`, and hardened `runtime` container | Agent: Main | Model: Tier 2 | Files: N/A | Verify: `make check && make verify-hardened`
-- [ ] `P0-T6` Commit and push `secondpass` to `origin`, then sync and verify CUDA GPU (`nvidia-smi`, `make build-gpu`, `make check-gpu`, `make verify-hardened-gpu`) on `bsa@192.168.1.181` | Agent: Main | Model: Tier 2 | Files: N/A | Verify: `ssh bsa@192.168.1.181 "... make check-gpu && make verify-hardened-gpu"`
-- [ ] `P0-T7` Sync `docs/master_plan.md`, `docs/architecture.md`, write `docs/phases/phase_0/status.md`, and push closure docs | Agent: Main | Model: Tier 2 | Files: `docs/master_plan.md`, `docs/architecture.md`, `docs/phases/phase_0/status.md`, `docs/phases/phase_0/implementation_plan.md` | Verify: `git status -sb && git log -n 2`
+- [x] `P0-T6` Commit and push `secondpass` to `origin`, then sync and verify CUDA GPU (`nvidia-smi`, `make build-gpu`, `make check-gpu`, `make verify-hardened-gpu`) on `bsa@192.168.1.181` | Agent: Main | Model: Tier 2 | Files: N/A | Verify: `ssh bsa@192.168.1.181 "... make check-gpu && make verify-hardened-gpu"`
+- [x] `P0-T7` Sync `docs/master_plan.md`, `docs/architecture.md`, write `docs/phases/phase_0/status.md`, and push closure docs | Agent: Main | Model: Tier 2 | Files: `docs/master_plan.md`, `docs/architecture.md`, `docs/phases/phase_0/status.md`, `docs/phases/phase_0/implementation_plan.md` | Verify: `git status -sb && git log -n 2`
 
 ---
 
