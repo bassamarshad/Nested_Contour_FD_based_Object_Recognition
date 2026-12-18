@@ -26,7 +26,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 ## 3. Current Active Phase
 
 - **Active Branch**: `secondpass`
-- **Current Active Phase**: `Phase 0 (In Progress)`
+- **Current Active Phase**: `Phase 0 Complete (ready for Phase 1)`
 
 ---
 
@@ -34,7 +34,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 
 | Phase | Title | Status | Key Deliverables |
 | :--- | :--- | :--- | :--- |
-| **Phase 0** | Clean Orphan `secondpass` Branch Bootstrap, Governance, Shared Schema v1.0.0 & Dual CPU/GPU Docker Harness | `in_progress` | Clean orphan `secondpass` branch, `AGENTS.md` + `docs/` governance, carried-over `HierarchyGraph` v1.0.0 schema, parameterized CPU/CUDA multi-stage `Dockerfile`, `docker-compose.yml` + `docker-compose.gpu.yml`, `Makefile`, typed `hfor` v0.2.0 scaffold (`runtime`, `cli`), and WSL2 CPU + Pop!_OS RTX 4070 CUDA verification |
+| **Phase 0** | Clean Orphan `secondpass` Branch Bootstrap, Governance, Shared Schema v1.0.0 & Dual CPU/GPU Docker Harness | `done` | Clean orphan `secondpass` branch, `AGENTS.md` + `docs/` governance, carried-over `HierarchyGraph` v1.0.0 schema, parameterized CPU/CUDA multi-stage `Dockerfile`, `docker-compose.yml` + `docker-compose.gpu.yml`, `Makefile`, typed `hfor` v0.2.0 scaffold (`runtime`, `cli`), and WSL2 CPU + Pop!_OS RTX 4070 CUDA verification |
 | **Phase 1** | Rich Textured/Cluttered Synthetic Dataset & Appearance/JEPA Micro-Anomaly Suite | `pending` | Textured/cluttered synthetic dataset generator + `APPEARANCE_DEFECT` (stains, micro-scratches, discoloration) and `JEPA_CONTEXT_MISMATCH` injectors, blurred/cluttered geometric anomalies, and `/data` dataset loader |
 | **Phase 2** | Neural Parent/Child Localization, Pose Canonicalization & High-Res Patch Tiling | `pending` | Neural parent/child detector & mask localizer (YOLO / Grounding DINO + SAM 2), canonicalized parent frame alignment, and high-resolution multi-scale patch tiling inside parent masks |
 | **Phase 3** | Dense Self-Supervised Visual Embeddings & FAISS Nominal Memory Bank | `pending` | `timm` DINOv2 dense node/patch embeddings (`EmbeddingRef`), per-slot FAISS nominal memory bank, and $S_{\text{mem}}$ scoring |
