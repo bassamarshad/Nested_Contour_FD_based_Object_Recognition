@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import torch
 from typer.testing import CliRunner
 
 from hfor import __version__
-from hfor.cli import HealthReport, app
+from hfor.cli import HealthReport, app, collect_health_report
 from hfor.runtime import detect_device, run_faiss_smoke, run_schema_smoke, run_torch_smoke
 
 runner = CliRunner()
@@ -72,3 +73,21 @@ def test_schema_command_stdout_and_file_output(tmp_path: Path) -> None:
     assert out_file.exists()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written == parsed
+
+
+def test_health_command_exits_nonzero_when_degraded(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _failing_faiss() -> tuple[bool, float]:
+        return (False, 999.0)
+
+    monkeypatch.setattr("hfor.cli.run_faiss_smoke", _failing_faiss)
+
+    direct_report = collect_health_report(prefer_cuda=False)
+    assert direct_report.status == "degraded"
+    assert direct_report.faiss_ok is False
+    assert direct_report.faiss_top1_l2 == 999.0
+
+    result = runner.invoke(app, ["health"])
+    assert result.exit_code == 1
+    cli_report = HealthReport.model_validate_json(result.stdout)
+    assert cli_report.status == "degraded"
+    assert cli_report.faiss_ok is False

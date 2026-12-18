@@ -31,6 +31,10 @@ verify-hardened:
 		hfor version >/dev/null && \
 		hfor schema --output /tmp/vh_schema.json >/dev/null && \
 		test -s /tmp/vh_schema.json"
+	rm -rf /tmp/hfor_vh_data && mkdir -p /tmp/hfor_vh_data
+	docker compose run --rm -v /tmp/hfor_vh_data:/out dev hfor dataset generate --output-dir /out --image-size 256 --golden 1 --nominal 1 --anomalies 1 --include-pass1 >/dev/null
+	docker compose run --rm -v /tmp/hfor_vh_data:/data:ro app dataset inspect --dataset-dir /data --verify-files >/dev/null
+	rm -rf /tmp/hfor_vh_data
 
 shell:
 	docker compose run --rm dev
@@ -59,6 +63,10 @@ verify-hardened-gpu:
 		hfor version >/dev/null && \
 		hfor schema --output /tmp/vh_schema.json >/dev/null && \
 		test -s /tmp/vh_schema.json"
+	rm -rf /tmp/hfor_vh_data && mkdir -p /tmp/hfor_vh_data
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/out dev hfor dataset generate --output-dir /out --image-size 256 --golden 1 --nominal 1 --anomalies 1 --include-pass1 >/dev/null
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_vh_data:/data:ro app dataset inspect --dataset-dir /data --verify-files >/dev/null
+	rm -rf /tmp/hfor_vh_data
 
 shell-gpu:
 	$(COMPOSE_GPU) run --rm dev

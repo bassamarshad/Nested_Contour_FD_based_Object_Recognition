@@ -211,6 +211,127 @@ def test_tree_integrity_validation_and_helpers() -> None:
         )
 
 
+def test_tree_integrity_defensive_validation_branches() -> None:
+    root = _make_node("root", parent_id=None, child_ids=("child",), depth=0, slot_id="root")
+    child = _make_node("child", parent_id="root", child_ids=(), depth=1, slot_id="child")
+
+    # Root node (parent_id=None) with depth != 0
+    with pytest.raises(ValidationError):
+        _make_node("root", parent_id=None, child_ids=(), depth=1, slot_id="root")
+
+    # Non-root node (parent_id="root") with depth == 0
+    with pytest.raises(ValidationError):
+        _make_node("child", parent_id="root", child_ids=(), depth=0, slot_id="child")
+
+    # root_node_id missing from nodes
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="missing_root",
+            nodes=(root, child),
+        )
+
+    # root_node_id pointing to a non-root node (parent_id != None or depth != 0)
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="child",
+            nodes=(root, child),
+        )
+
+    # Multiple root nodes (parent_id=None)
+    second_root = _make_node("root_2", parent_id=None, child_ids=(), depth=0, slot_id="root_2")
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="root",
+            nodes=(root, child, second_root),
+        )
+
+    # Child node referencing missing parent_id
+    orphan = _make_node(
+        "orphan", parent_id="missing_parent", child_ids=(), depth=1, slot_id="orphan"
+    )
+    root_no_children = _make_node("root", parent_id=None, child_ids=(), depth=0, slot_id="root")
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="root",
+            nodes=(root_no_children, orphan),
+        )
+
+    # Duplicate entries in child_ids
+    dup_root = _make_node(
+        "root", parent_id=None, child_ids=("child", "child"), depth=0, slot_id="root"
+    )
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="root",
+            nodes=(dup_root, child),
+        )
+
+    # Missing child_id referenced in parent.child_ids
+    missing_child_root = _make_node(
+        "root", parent_id=None, child_ids=("child", "ghost"), depth=0, slot_id="root"
+    )
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="root",
+            nodes=(missing_child_root, child),
+        )
+
+    # Child listed in parent.child_ids whose parent_id points to a different node
+    root_with_gc = _make_node(
+        "root",
+        parent_id=None,
+        child_ids=("child", "grandchild"),
+        depth=0,
+        slot_id="root",
+    )
+    parent_child = _make_node(
+        "child", parent_id="root", child_ids=("grandchild",), depth=1, slot_id="child"
+    )
+    grandchild = _make_node(
+        "grandchild", parent_id="child", child_ids=(), depth=2, slot_id="grandchild"
+    )
+    with pytest.raises(ValidationError):
+        HierarchyGraph(
+            graph_id="g",
+            source_image_id="img",
+            image_width=128,
+            image_height=128,
+            object_class="obj",
+            root_node_id="root",
+            nodes=(root_with_gc, parent_child, grandchild),
+        )
+
+
 def test_dataset_manifest_and_json_schema_export() -> None:
     entry = SampleIndexEntry(
         sample_id="s_0",
