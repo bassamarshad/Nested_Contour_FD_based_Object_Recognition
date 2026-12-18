@@ -28,6 +28,14 @@ from hfor.datasets import (
     load_image_file,
     summarize_dataset,
 )
+from hfor.embeddings import (
+    Dinov2Config,
+    EmbeddingBackend,
+    EmbeddingConfig,
+    HierarchicalEmbeddingExtractor,
+    MultiScalePatchConfig,
+    build_encoder,
+)
 from hfor.localization import (
     CanonicalizeConfig,
     GroundingDinoSam2Config,
@@ -45,6 +53,11 @@ from hfor.localization import (
     YoloSam2Detector,
     save_checkpoint,
     train_neural_localizer,
+)
+from hfor.memory_bank import (
+    DistanceMetric,
+    FaissNominalMemoryBank,
+    MemoryBankConfig,
 )
 from hfor.runtime import (
     DeviceInfo,
@@ -70,8 +83,14 @@ localize_app = typer.Typer(
     help="Train and run Pass 2 neural parent/child localization.",
     no_args_is_help=True,
 )
+bank_app = typer.Typer(
+    name="bank",
+    help="Build and score Pass 2 FAISS nominal memory banks.",
+    no_args_is_help=True,
+)
 app.add_typer(dataset_app, name="dataset")
 app.add_typer(localize_app, name="localize")
+app.add_typer(bank_app, name="bank")
 
 
 class HealthReport(BaseModel):
@@ -393,6 +412,47 @@ def train_fpn_command(
     typer.echo(json.dumps(payload, indent=2))
 
 
+def _resolve_detector(
+    resolved_backend: LocalizationBackend,
+    *,
+    weights: Path | None,
+    sam_weights: Path | None,
+    graph: Path | None,
+    device: str,
+) -> RegionDetector:
+    if resolved_backend == LocalizationBackend.ORACLE:
+        if graph is None:
+            msg = "--graph is required when --backend oracle is selected."
+            raise ValueError(msg)
+        gt_graph = load_graph(graph)
+        return OracleMaskDetector.from_graph(gt_graph)
+    if resolved_backend == LocalizationBackend.NEURAL_FPN:
+        return NeuralFpnDetector(config=NeuralFpnConfig(device=device, weights_path=weights))
+    if resolved_backend == LocalizationBackend.GDINO_SAM2:
+        gdino_cfg = (
+            GroundingDinoSam2Config(device=device, model_dir=weights)
+            if weights is not None
+            else GroundingDinoSam2Config(device=device)
+        )
+        return GroundingDinoSam2Detector(config=gdino_cfg)
+    yolo_cfg = (
+        YoloSam2Config(yolo_weights=weights, sam2_weights=sam_weights, device=device)
+        if weights is not None
+        else YoloSam2Config(sam2_weights=sam_weights, device=device)
+    )
+    return YoloSam2Detector(config=yolo_cfg)
+
+
+def _override_embedding_device(emb_cfg: EmbeddingConfig, device: str) -> EmbeddingConfig:
+    if emb_cfg.backend == EmbeddingBackend.DINOV2:
+        return emb_cfg.model_copy(
+            update={"dinov2": emb_cfg.dinov2.model_copy(update={"device": device})}
+        )
+    return emb_cfg.model_copy(
+        update={"multiscale_patch": emb_cfg.multiscale_patch.model_copy(update={"device": device})}
+    )
+
+
 @localize_app.command("run")
 def run_localize_command(
     image: Annotated[
@@ -440,32 +500,13 @@ def run_localize_command(
         resolved_backend = LocalizationBackend(backend)
         scales = _parse_tile_scales(tile_scales)
         image_rgb = load_image_file(image, mode="rgb")
-
-        detector: RegionDetector
-        if resolved_backend == LocalizationBackend.ORACLE:
-            if graph is None:
-                msg = "--graph is required when --backend oracle is selected."
-                raise ValueError(msg)
-            gt_graph = load_graph(graph)
-            detector = OracleMaskDetector.from_graph(gt_graph)
-        elif resolved_backend == LocalizationBackend.NEURAL_FPN:
-            detector = NeuralFpnDetector(
-                config=NeuralFpnConfig(device=device, weights_path=weights)
-            )
-        elif resolved_backend == LocalizationBackend.GDINO_SAM2:
-            gdino_cfg = (
-                GroundingDinoSam2Config(device=device, model_dir=weights)
-                if weights is not None
-                else GroundingDinoSam2Config(device=device)
-            )
-            detector = GroundingDinoSam2Detector(config=gdino_cfg)
-        else:
-            yolo_cfg = (
-                YoloSam2Config(yolo_weights=weights, sam2_weights=sam_weights, device=device)
-                if weights is not None
-                else YoloSam2Config(sam2_weights=sam_weights, device=device)
-            )
-            detector = YoloSam2Detector(config=yolo_cfg)
+        detector = _resolve_detector(
+            resolved_backend,
+            weights=weights,
+            sam_weights=sam_weights,
+            graph=graph,
+            device=device,
+        )
 
         pipeline_cfg = LocalizationPipelineConfig(
             backend=resolved_backend,
@@ -508,4 +549,256 @@ def run_localize_command(
             for obj in scene.objects
         ],
     }
+    typer.echo(json.dumps(summary_payload, indent=2))
+
+
+@bank_app.command("build")
+def build_bank_command(
+    dataset_dir: Annotated[
+        Path,
+        typer.Option("--dataset-dir", help="Dataset directory containing manifest.json."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir", help="Directory to write bank_manifest.json and FAISS indices."
+        ),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for neural_fpn."),
+    ] = None,
+    encoder: Annotated[
+        str,
+        typer.Option("--encoder", help="Embedding encoder: multiscale_patch or dinov2."),
+    ] = EmbeddingBackend.MULTISCALE_PATCH.value,
+    dinov2_model: Annotated[
+        str,
+        typer.Option("--dinov2-model", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    checkpoint: Annotated[
+        Path | None,
+        typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
+    ] = None,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=2048, help="Canonical parent crop size."),
+    ] = 256,
+    tile_scales: Annotated[
+        str,
+        typer.Option("--tile-scales", help="Comma-separated canonical tile sizes (e.g. 64,128)."),
+    ] = "64,128",
+    metric: Annotated[
+        str,
+        typer.Option("--metric", help="FAISS distance metric: l2 or cosine."),
+    ] = DistanceMetric.L2.value,
+    coreset_ratio: Annotated[
+        float,
+        typer.Option("--coreset-ratio", min=0.05, max=1.0, help="Coreset subsampling ratio."),
+    ] = 1.0,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Build and calibrate a FAISS nominal memory bank from nominal dataset samples."""
+    try:
+        resolved_loc = LocalizationBackend(backend)
+        resolved_enc = EmbeddingBackend(encoder)
+        resolved_metric = DistanceMetric(metric)
+        scales = _parse_tile_scales(tile_scales)
+
+        samples = list(iter_dataset(dataset_dir, is_anomalous=False, mode="rgb"))
+        if not samples:
+            samples = list(iter_dataset(dataset_dir, mode="rgb"))
+        if not samples:
+            msg = f"No samples found in dataset directory '{dataset_dir}'."
+            raise ValueError(msg)
+
+        emb_cfg = EmbeddingConfig(
+            backend=resolved_enc,
+            dinov2=Dinov2Config(
+                model_name=dinov2_model,
+                checkpoint_path=checkpoint,
+                pretrained=checkpoint is not None,
+                device=device,
+            ),
+            multiscale_patch=MultiScalePatchConfig(device=device),
+        )
+        extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+        pipeline_cfg = LocalizationPipelineConfig(
+            backend=resolved_loc,
+            canonicalize=CanonicalizeConfig(canvas_size=canvas_size),
+            tiling=TilingConfig(scales=scales),
+        )
+
+        shared_detector: RegionDetector | None = None
+        if resolved_loc != LocalizationBackend.ORACLE:
+            shared_detector = _resolve_detector(
+                resolved_loc,
+                weights=fpn_weights,
+                sam_weights=None,
+                graph=None,
+                device=device,
+            )
+
+        bundles = []
+        for sample in samples:
+            detector = (
+                OracleMaskDetector.from_graph(sample.record.expected_graph)
+                if shared_detector is None
+                else shared_detector
+            )
+            localizer = HierarchicalLocalizer(detector, config=pipeline_cfg)
+            scene = localizer.localize_scene(
+                sample.image,
+                source_image_id=sample.record.sample_id,
+            )
+            for obj in scene.objects:
+                bundles.append(extractor.extract_object(obj))
+
+        if not bundles:
+            msg = (
+                f"No parent objects detected across {len(samples)} sample(s) using backend "
+                f"'{resolved_loc.value}'."
+            )
+            raise ValueError(msg)
+
+        bank = FaissNominalMemoryBank.fit(
+            bundles,
+            embedding_config=emb_cfg,
+            config=MemoryBankConfig(metric=resolved_metric, coreset_ratio=coreset_ratio),
+            canvas_size=canvas_size,
+            tile_scales=scales,
+        )
+        manifest_path = bank.save(output_dir)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "bank_dir": str(output_dir),
+        "manifest_path": str(manifest_path),
+        "object_classes": list(bank.object_classes),
+        "bundle_count": len(bundles),
+        "dim": bank.dim,
+        "model_name": bank.model_name,
+        "metric": bank.config.metric.value,
+    }
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@bank_app.command("score")
+def score_bank_command(
+    bank_dir: Annotated[
+        Path,
+        typer.Option("--bank-dir", help="Persisted memory bank directory containing manifest."),
+    ],
+    image: Annotated[
+        Path,
+        typer.Option("--image", help="Path to input RGB image file."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend", help="Localization backend: oracle, neural_fpn, gdino_sam2, yolo_sam2."
+        ),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for localization backend."),
+    ] = None,
+    graph: Annotated[
+        Path | None,
+        typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--output-dir", help="Optional directory to write scored graphs and heatmaps."
+        ),
+    ] = None,
+    inline_vectors: Annotated[
+        bool,
+        typer.Option("--inline-vectors/--no-inline-vectors", help="Embed vectors in graph JSON."),
+    ] = False,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Score an input image against a persisted FAISS nominal memory bank."""
+    try:
+        bank = FaissNominalMemoryBank.load(bank_dir)
+        emb_cfg = _override_embedding_device(bank.embedding_config, device)
+        extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+
+        resolved_loc = LocalizationBackend(backend)
+        image_rgb = load_image_file(image, mode="rgb")
+        detector = _resolve_detector(
+            resolved_loc,
+            weights=fpn_weights,
+            sam_weights=None,
+            graph=graph,
+            device=device,
+        )
+        canvas_size = bank.canvas_size if bank.canvas_size is not None else 256
+        scales = bank.tile_scales if bank.tile_scales else (64, 128)
+        pipeline_cfg = LocalizationPipelineConfig(
+            backend=resolved_loc,
+            canonicalize=CanonicalizeConfig(canvas_size=canvas_size),
+            tiling=TilingConfig(scales=scales),
+        )
+        localizer = HierarchicalLocalizer(detector, config=pipeline_cfg)
+        scene = localizer.localize_scene(image_rgb, source_image_id=image.stem)
+
+        object_summaries: list[dict[str, object]] = []
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+        for obj in scene.objects:
+            bundle, score_res = bank.score_object(obj, extractor)
+            scored_graph = bank.attach_scores_to_graph(
+                obj.graph,
+                score_res,
+                bundle=bundle,
+                inline_vectors=inline_vectors,
+            )
+            if output_dir is not None:
+                save_graph(scored_graph, output_dir / f"{scored_graph.graph_id}_scored.json")
+                if score_res.canonical_score_map is not None:
+                    np.save(
+                        output_dir / f"{scored_graph.graph_id}_s_mem.npy",
+                        score_res.canonical_score_map,
+                    )
+            object_summaries.append(
+                {
+                    "graph_id": scored_graph.graph_id,
+                    "object_class": scored_graph.object_class,
+                    "is_anomalous": score_res.is_anomalous,
+                    "parent_score": round(score_res.parent_score.memory_bank_score, 4),
+                    "max_node_score": round(score_res.max_node_score, 4),
+                    "max_tile_score": round(score_res.max_tile_score, 4),
+                }
+            )
+
+        summary_payload = {
+            "source_image_id": scene.source_image_id,
+            "bank_dir": str(bank_dir),
+            "object_count": len(object_summaries),
+            "objects": object_summaries,
+        }
+        if output_dir is not None:
+            (output_dir / "score_summary.json").write_text(
+                json.dumps(summary_payload, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
     typer.echo(json.dumps(summary_payload, indent=2))
