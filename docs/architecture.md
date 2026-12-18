@@ -30,12 +30,12 @@ src/hfor/
 ├── __init__.py          # Package metadata (v0.2.0) & public exports
 ├── py.typed             # PEP 561 typed package marker
 ├── runtime.py           # Phase 0: CUDA/CPU device detection, PyTorch, FAISS & schema smoke checks
-├── cli.py               # Phase 0/1/2: Typer CLI (`version`, `health`, `schema`, `dataset`, `localize`)
+├── cli.py               # Phase 0/1/2/3: Typer CLI (`version`, `health`, `schema`, `dataset`, `localize`, `bank`)
 ├── schema/              # Shared v1.0.0: Canonical Pydantic parent-child graph & dataset contracts
 ├── datasets/            # Phase 1: Textured/cluttered RGB synthetic, multi-object & appearance/JEPA datasets
 ├── localization/        # Phase 2: Neural parent/child detection, masks, pose canonicalization & tiling
-├── embeddings/          # Phase 3 (planned): Dense DINOv2 feature extraction & EmbeddingRef builders
-├── memory_bank/         # Phase 3 (planned): Per-slot FAISS nominal memory bank & S_mem scoring
+├── embeddings/          # Phase 3: Dense DINOv2 & offline multi-scale encoders + hierarchical extractors
+├── memory_bank/         # Phase 3: Per-archetype/slot/sub-patch/tile FAISS nominal memory bank & S_mem scoring
 ├── jepa/                # Phase 4 (planned): PyTorch JEPA predictor, training loop & JepaResidual scoring
 ├── anomaly/             # Phase 4 (planned): Fused (S_mem + S_JEPA + S_struct) scorer
 ├── viz/                 # Phase 4 (planned): Spatial residual heatmap & bounding-box anomaly overlays
@@ -108,3 +108,17 @@ src/hfor/
 3. **Invertible Canonicalization & Multi-Scale Parent-Masked Tiling**:
    - `CanonicalFrameTransform` stores exact analytical `forward_matrix` / `inverse_matrix` (`< 1e-6` px round-trip error) alongside `project_canonical_heatmap_to_image` for Phase 4 spatial residual projection.
    - `extract_multiscale_tiles` slides multi-scale windows strictly over the canonical parent mask, recording parent-normalized `relative_center` ($\Delta p$), overlapping child `node_id`s, and inverse-projected `image_quad` / `image_bbox` coordinates.
+
+---
+
+## 8. Phase 3 Resolved Defaults & Decisions
+
+1. **Dual Dense Visual Encoders (`src/hfor/embeddings/`)**:
+   - `TimmDinov2Encoder` (`dinov2` backend) wraps `timm` DINOv2 and DINOv2-reg4 models (`vit_small_patch14_dinov2.lvd142m`, `vit_base_patch14_dinov2.lvd142m`, `reg4` variants) with `dynamic_img_size=True`, dynamic `num_prefix_tokens` slicing, CUDA fp16/bf16 autocast (`155.66 MB` peak VRAM for ViT-S/14), and offline `/models:ro` + `local_files_only=True` weight guards.
+   - `MultiScalePatchEncoder` (`multiscale_patch` backend, default `input_size=256`, `patch_size=8`, `embedding_dim=192`) computes deterministic PyTorch dense appearance features (centered RGB, luminance, raw & luminance-normalized opponent chromaticity, 4-orientation Sobel energies, 5x5 dilated Laplacian/high-pass micro-scratch peaks, and 3x3 neighborhood contrast) with zero external downloads.
+2. **Hybrid Node + Foreground Sub-Patch + Tile Extraction**:
+   - `HierarchicalEmbeddingExtractor` defaults to `NodeExtractionMode.HYBRID`, fusing dense canonical mask pooling with padded focused child crops, extracting up to `128` foreground `patch_vectors` per node (`NodeEmbedding.patch_vectors`) to prevent pooling dilution on subtle stains/scratches, and batch-encoding parent-masked `PatchTileGrid` patches.
+3. **Three-Tier `faiss-cpu` Memory Bank & LOO Calibration (`src/hfor/memory_bank/`)**:
+   - `FaissNominalMemoryBank` maintains per-archetype `parent_index`, `slot_indices` + `slot_patch_indices` (calibrated via top-3 mean sub-patch LOO distances), `depth_indices` fallback, and spatially grounded `patch_indices` (using `IndexFlatL2` over `[z, spatial_pos_weight * dx, spatial_pos_weight * dy]` candidate selection followed by exact appearance distance).
+   - Defaults to `k_neighbors=1` (PatchCore-style multi-colorway nearest-neighbor matching preventing cross-colorway LOO threshold inflation on small banks) and pure-NumPy canonical geometric slot matching (`match_nodes_to_slots`, zero `scipy` dependency) when `node.slot_id is None`.
+   - Persists read-only-safe directories (`bank_manifest.json` + `indices/**/*.faiss` + `.npy`) verified under `/models:ro` via `hfor bank build` and `hfor bank score`.
