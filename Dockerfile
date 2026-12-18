@@ -32,7 +32,11 @@ RUN pip install --no-cache-dir \
     "pillow>=10.0.0,<12.0.0" \
     "numpy>=1.26.0,<3.0.0" \
     "pydantic>=2.7.0,<3.0.0" \
-    "typer>=0.12.0,<1.0.0"
+    "typer>=0.12.0,<1.0.0" \
+    "transformers>=4.48.0,<6.0.0" \
+    "ultralytics>=8.3.0,<9.0.0" \
+    && if pip show opencv-python >/dev/null 2>&1; then pip uninstall -y opencv-python; fi \
+    && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10.0,<5.0.0"
 
 
 FROM deps AS dev
@@ -52,7 +56,9 @@ ENV PYTEST_ADDOPTS="-o cache_dir=/tmp/.pytest_cache" \
     MYPY_CACHE_DIR="/tmp/.mypy_cache" \
     COVERAGE_FILE="/tmp/.coverage" \
     TORCH_HOME="/tmp/.cache/torch" \
-    HF_HOME="/tmp/.cache/huggingface"
+    HF_HOME="/tmp/.cache/huggingface" \
+    YOLO_CONFIG_DIR="/tmp/.config/Ultralytics" \
+    MPLCONFIGDIR="/tmp/.config/matplotlib"
 
 USER appuser
 CMD ["bash"]
@@ -77,7 +83,9 @@ RUN pip install --no-cache-dir --no-deps /wheels/*.whl \
 
 ENV HOME="/tmp" \
     TORCH_HOME="/tmp/.cache/torch" \
-    HF_HOME="/tmp/.cache/huggingface"
+    HF_HOME="/tmp/.cache/huggingface" \
+    YOLO_CONFIG_DIR="/tmp/.config/Ultralytics" \
+    MPLCONFIGDIR="/tmp/.config/matplotlib"
 
 USER appuser
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["hfor", "health"]

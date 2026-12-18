@@ -49,6 +49,8 @@ def test_health_command_and_require_cuda_behavior() -> None:
     assert report.torch_smoke_ok is True
     assert report.faiss_ok is True
     assert report.schema_ok is True
+    assert len(report.transformers_version) > 0
+    assert len(report.ultralytics_version) > 0
 
     cuda_result = runner.invoke(app, ["health", "--require-cuda"])
     if torch.cuda.is_available():
