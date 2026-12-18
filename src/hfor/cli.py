@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import platform
 from pathlib import Path
@@ -18,7 +19,33 @@ import typer
 from pydantic import BaseModel, ConfigDict, Field
 
 from hfor import __version__
-from hfor.datasets import RenderConfig, generate_dataset, summarize_dataset
+from hfor.datasets import (
+    RenderConfig,
+    generate_dataset,
+    generate_sample,
+    iter_dataset,
+    list_archetypes,
+    load_image_file,
+    summarize_dataset,
+)
+from hfor.localization import (
+    CanonicalizeConfig,
+    GroundingDinoSam2Config,
+    GroundingDinoSam2Detector,
+    HierarchicalLocalizer,
+    LocalizationBackend,
+    LocalizationPipelineConfig,
+    NeuralFpnConfig,
+    NeuralFpnDetector,
+    NeuralFpnTrainConfig,
+    OracleMaskDetector,
+    RegionDetector,
+    TilingConfig,
+    YoloSam2Config,
+    YoloSam2Detector,
+    save_checkpoint,
+    train_neural_localizer,
+)
 from hfor.runtime import (
     DeviceInfo,
     detect_device,
@@ -26,7 +53,7 @@ from hfor.runtime import (
     run_schema_smoke,
     run_torch_smoke,
 )
-from hfor.schema.graph import SCHEMA_VERSION, export_json_schema
+from hfor.schema.graph import SCHEMA_VERSION, export_json_schema, load_graph, save_graph
 
 app = typer.Typer(
     name="hfor",
@@ -38,7 +65,13 @@ dataset_app = typer.Typer(
     help="Generate and inspect Pass 2 synthetic datasets.",
     no_args_is_help=True,
 )
+localize_app = typer.Typer(
+    name="localize",
+    help="Train and run Pass 2 neural parent/child localization.",
+    no_args_is_help=True,
+)
 app.add_typer(dataset_app, name="dataset")
+app.add_typer(localize_app, name="localize")
 
 
 class HealthReport(BaseModel):
@@ -59,6 +92,8 @@ class HealthReport(BaseModel):
     numpy_version: str = Field(min_length=1)
     opencv_version: str = Field(min_length=1)
     pydantic_version: str = Field(min_length=1)
+    transformers_version: str = Field(min_length=1)
+    ultralytics_version: str = Field(min_length=1)
     device: DeviceInfo
     torch_smoke_ok: bool
     torch_smoke_device: str = Field(min_length=1)
@@ -89,6 +124,8 @@ def collect_health_report(prefer_cuda: bool = True) -> HealthReport:
         numpy_version=str(np.__version__),
         opencv_version=str(cv2.__version__),
         pydantic_version=str(pydantic.__version__),
+        transformers_version=importlib.metadata.version("transformers"),
+        ultralytics_version=importlib.metadata.version("ultralytics"),
         device=device,
         torch_smoke_ok=torch_smoke_ok,
         torch_smoke_device=torch_smoke_device,
@@ -248,3 +285,227 @@ def inspect_dataset_command(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(summary.model_dump_json(indent=2))
+
+
+def _parse_tile_scales(tile_scales: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in tile_scales.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("tile-scales must contain at least one positive integer.")
+    scales = tuple(int(part) for part in parts)
+    for scale in scales:
+        if scale < 16:
+            msg = f"Tile scale must be >= 16 px, got {scale}."
+            raise ValueError(msg)
+    return scales
+
+
+@localize_app.command("train-fpn")
+def train_fpn_command(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Directory to write fpn_localizer.pt and metrics."),
+    ],
+    dataset_dir: Annotated[
+        Path | None,
+        typer.Option("--dataset-dir", help="Optional dataset directory containing manifest.json."),
+    ] = None,
+    epochs: Annotated[
+        int,
+        typer.Option("--epochs", min=1, max=500, help="Number of FPN training epochs."),
+    ] = 6,
+    image_size: Annotated[
+        int,
+        typer.Option("--image-size", min=64, max=1024, help="FPN square input resolution."),
+    ] = 256,
+    base_channels: Annotated[
+        int,
+        typer.Option("--base-channels", min=8, max=64, help="Encoder base channel width."),
+    ] = 24,
+    samples_per_archetype: Annotated[
+        int,
+        typer.Option(
+            "--samples-per-archetype",
+            min=1,
+            max=100,
+            help="Synthetic samples per archetype when --dataset-dir is omitted.",
+        ),
+    ] = 4,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Deterministic training and synthesis seed."),
+    ] = 42,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Train the offline PyTorch HierarchicalMaskNet localizer and save a checkpoint."""
+    try:
+        if dataset_dir is not None:
+            samples = list(iter_dataset(dataset_dir, is_anomalous=False, mode="rgb"))
+            if not samples:
+                samples = list(iter_dataset(dataset_dir, mode="rgb"))
+        else:
+            render_cfg = RenderConfig.nominal_textured(image_size=max(256, image_size))
+            samples = []
+            sample_idx = 0
+            for assembly_type in list_archetypes():
+                for rep in range(samples_per_archetype):
+                    samples.append(
+                        generate_sample(
+                            assembly_type,
+                            seed=seed + sample_idx,
+                            sample_id=f"fpn_train_{assembly_type.value}_{rep}",
+                            render_config=render_cfg,
+                        )
+                    )
+                    sample_idx += 1
+
+        train_cfg = NeuralFpnTrainConfig(
+            epochs=epochs,
+            input_size=image_size,
+            base_channels=base_channels,
+            seed=seed,
+            device=device,
+        )
+        model, metrics = train_neural_localizer(samples, config=train_cfg)
+        infer_cfg = NeuralFpnConfig(
+            input_size=image_size,
+            base_channels=base_channels,
+            device=device,
+        )
+        ckpt_path = save_checkpoint(
+            model,
+            output_dir / "fpn_localizer.pt",
+            config=infer_cfg,
+            metrics=metrics,
+        )
+        (output_dir / "train_metrics.json").write_text(
+            metrics.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload = metrics.model_dump()
+    payload["checkpoint_path"] = str(ckpt_path)
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@localize_app.command("run")
+def run_localize_command(
+    image: Annotated[
+        Path,
+        typer.Option("--image", help="Path to input RGB image file."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            help="Localization backend: neural_fpn, gdino_sam2, yolo_sam2, or oracle.",
+        ),
+    ] = LocalizationBackend.NEURAL_FPN.value,
+    weights: Annotated[
+        Path | None,
+        typer.Option("--weights", help="Optional checkpoint or model directory path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional SAM 2 checkpoint path for yolo_sam2."),
+    ] = None,
+    graph: Annotated[
+        Path | None,
+        typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Optional directory to write graphs, crops, and tiles."),
+    ] = None,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=2048, help="Canonical parent crop size."),
+    ] = 256,
+    tile_scales: Annotated[
+        str,
+        typer.Option("--tile-scales", help="Comma-separated canonical tile sizes (e.g. 64,128)."),
+    ] = "64,128",
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Run parent/child localization, canonicalization, and patch tiling on an image."""
+    try:
+        resolved_backend = LocalizationBackend(backend)
+        scales = _parse_tile_scales(tile_scales)
+        image_rgb = load_image_file(image, mode="rgb")
+
+        detector: RegionDetector
+        if resolved_backend == LocalizationBackend.ORACLE:
+            if graph is None:
+                msg = "--graph is required when --backend oracle is selected."
+                raise ValueError(msg)
+            gt_graph = load_graph(graph)
+            detector = OracleMaskDetector.from_graph(gt_graph)
+        elif resolved_backend == LocalizationBackend.NEURAL_FPN:
+            detector = NeuralFpnDetector(
+                config=NeuralFpnConfig(device=device, weights_path=weights)
+            )
+        elif resolved_backend == LocalizationBackend.GDINO_SAM2:
+            gdino_cfg = (
+                GroundingDinoSam2Config(device=device, model_dir=weights)
+                if weights is not None
+                else GroundingDinoSam2Config(device=device)
+            )
+            detector = GroundingDinoSam2Detector(config=gdino_cfg)
+        else:
+            yolo_cfg = (
+                YoloSam2Config(yolo_weights=weights, sam2_weights=sam_weights, device=device)
+                if weights is not None
+                else YoloSam2Config(sam2_weights=sam_weights, device=device)
+            )
+            detector = YoloSam2Detector(config=yolo_cfg)
+
+        pipeline_cfg = LocalizationPipelineConfig(
+            backend=resolved_backend,
+            canonicalize=CanonicalizeConfig(canvas_size=canvas_size),
+            tiling=TilingConfig(scales=scales),
+        )
+        localizer = HierarchicalLocalizer(detector, config=pipeline_cfg)
+        scene = localizer.localize_scene(image_rgb, source_image_id=image.stem)
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for obj in scene.objects:
+                save_graph(obj.graph, output_dir / f"{obj.graph.graph_id}.json")
+                crop_bgr = cv2.cvtColor(obj.canonical_crop.canonical_rgb, cv2.COLOR_RGB2BGR)
+                cv2.imwrite(str(output_dir / f"{obj.graph.graph_id}_canonical.png"), crop_bgr)
+                tile_specs = [spec.model_dump() for spec in obj.tile_grid.to_manifest()]
+                (output_dir / f"{obj.graph.graph_id}_tiles.json").write_text(
+                    json.dumps(tile_specs, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    summary_payload = {
+        "source_image_id": scene.source_image_id,
+        "backend": scene.backend.value,
+        "image_width": scene.image_width,
+        "image_height": scene.image_height,
+        "object_count": len(scene.objects),
+        "runtime_ms": round(scene.runtime_ms, 3),
+        "objects": [
+            {
+                "graph_id": obj.graph.graph_id,
+                "object_class": obj.graph.object_class,
+                "node_count": len(obj.graph.nodes),
+                "tile_count": len(obj.tile_grid.tiles),
+                "confidence": round(obj.confidence, 4),
+            }
+            for obj in scene.objects
+        ],
+    }
+    typer.echo(json.dumps(summary_payload, indent=2))

@@ -18,6 +18,8 @@ dependencies = [
     "numpy>=1.26.0,<3.0.0",
     "pydantic>=2.7.0,<3.0.0",
     "typer>=0.12.0,<1.0.0",
+    "transformers>=4.48.0,<6.0.0",
+    "ultralytics>=8.3.0,<9.0.0",
 ]
 
 [project.optional-dependencies]
@@ -54,7 +56,17 @@ cache_dir = "/tmp/.mypy_cache"
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["faiss", "timm", "torchvision"]
+module = [
+    "faiss",
+    "timm",
+    "timm.*",
+    "torchvision",
+    "torchvision.*",
+    "transformers",
+    "transformers.*",
+    "ultralytics",
+    "ultralytics.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
