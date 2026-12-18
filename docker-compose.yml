@@ -1,0 +1,63 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    image: hfor-p2-dev:local
+    volumes:
+      - .:/app
+    working_dir: /app
+    stdin_open: true
+    tty: true
+
+  lint:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    image: hfor-p2-dev:local
+    volumes:
+      - .:/app
+    working_dir: /app
+    command:
+      - sh
+      - -c
+      - ruff check src tests && ruff format --check src tests && mypy --strict src tests
+
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    image: hfor-p2-dev:local
+    volumes:
+      - .:/app
+    working_dir: /app
+    command:
+      - pytest
+      - -v
+      - --cov=hfor
+      - --cov-report=term-missing
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    image: hfor-p2-runtime:local
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
