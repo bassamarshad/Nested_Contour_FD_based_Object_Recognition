@@ -48,7 +48,7 @@ Build `src/hfor/datasets/` for Pass 2 (`secondpass`) while preserving 100% wire 
 - [x] `P1-T5` Wire `hfor dataset generate` and `hfor dataset inspect` Typer CLI subcommands (`Annotated` `typer.Option`) | Agent: Subagent | Model: Tier 2 | Files: `src/hfor/cli.py` | Verify: `make lint`
 - [x] `P1-T6` Add comprehensive dataset/anomaly/loader/CLI tests plus Phase 0 schema & CLI degraded-path coverage tests | Agent: Subagent | Model: Tier 2 | Files: `tests/test_datasets.py`, `tests/test_schema.py`, `tests/test_smoke.py` | Verify: `make lint && make test`
 - [x] `P1-T7` Rebuild runtime image and verify local WSL2 CPU gates plus hardened `/data:ro` dataset inspection | Agent: Main | Model: Tier 2 | Files: `Makefile` (optional `/data:ro` smoke target) | Verify: `make build-app && make check && make verify-hardened`
-- [ ] `P1-T8` Commit & push Phase 1 to `origin/secondpass`, verify CUDA/GPU gates on `bsa@192.168.1.181`, and complete Phase 1 closure docs | Agent: Main | Model: Tier 2 | Files: `docs/master_plan.md`, `docs/architecture.md`, `docs/phases/phase_1/implementation_plan.md`, `docs/phases/phase_1/status.md` | Verify: `ssh bsa@192.168.1.181 "... make build-gpu && make check-gpu && make verify-hardened-gpu"`
+- [x] `P1-T8` Commit & push Phase 1 to `origin/secondpass`, verify CUDA/GPU gates on `bsa@192.168.1.181`, and complete Phase 1 closure docs | Agent: Main | Model: Tier 2 | Files: `docs/master_plan.md`, `docs/architecture.md`, `docs/phases/phase_1/implementation_plan.md`, `docs/phases/phase_1/status.md` | Verify: `ssh bsa@192.168.1.181 "... make build-gpu && make check-gpu && make verify-hardened-gpu"`
 
 ---
 
