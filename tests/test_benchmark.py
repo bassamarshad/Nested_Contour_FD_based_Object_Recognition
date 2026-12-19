@@ -1,0 +1,213 @@
+"""Offline tests for Phase 4 benchmark suite and CLI commands (jepa, pipeline, inspect)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from hfor.benchmark import (
+    BenchmarkConfig,
+    BenchmarkMode,
+    BenchmarkReport,
+    run_benchmark,
+    save_benchmark_report,
+)
+from hfor.cli import app
+from hfor.datasets import generate_dataset
+from hfor.schema.graph import HierarchyGraph
+
+runner = CliRunner()
+
+
+def test_benchmark_runner_modes_and_report_export(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "dataset"
+    generate_dataset(
+        output_dir=ds_dir,
+        base_seed=77,
+        golden_per_archetype=1,
+        nominal_per_archetype=1,
+        anomalies_per_type=1,
+    )
+
+    cfg = BenchmarkConfig(
+        mode=BenchmarkMode.ALL,
+        train_per_archetype=9,
+        val_per_archetype=3,
+        eval_nominal_per_archetype=3,
+        anomalies_per_type=1,
+        image_size=256,
+        canvas_size=256,
+        tile_scales=(64, 128),
+        jepa_epochs=60,
+        run_ablation=True,
+        render_overlays=True,
+        device="cpu",
+    )
+    report = run_benchmark(cfg, data_dir=ds_dir)
+    assert report.synthetic is not None
+    assert report.stress is not None
+    assert report.multi_object is not None
+    assert report.dataset is not None
+    assert len(report.modality_ablation) == 4
+    assert report.synthetic.tpr >= 0.85
+    assert report.synthetic.fpr <= 0.15
+
+    out_dir = tmp_path / "bench_out"
+    json_path, md_path = save_benchmark_report(report, out_dir)
+    assert json_path.is_file()
+    assert md_path.is_file()
+
+    reloaded = BenchmarkReport.model_validate_json(json_path.read_text(encoding="utf-8"))
+    assert reloaded == report
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "Modality Ablation" in md_text
+    assert "Verified Pass 1 Baseline Reference" in md_text
+
+
+def test_phase4_cli_jepa_pipeline_inspect_and_benchmark(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "cli_data"
+    _, samples = generate_dataset(
+        output_dir=ds_dir,
+        base_seed=42,
+        golden_per_archetype=2,
+        nominal_per_archetype=1,
+        anomalies_per_type=1,
+    )
+    anom_sample = next(s for s in samples if s.record.is_anomalous)
+    img_path = ds_dir / anom_sample.record.image_relpath  # type: ignore[operator]
+    graph_path = ds_dir / anom_sample.record.graph_relpath  # type: ignore[operator]
+
+    # 1. hfor jepa train & score
+    jepa_dir = tmp_path / "jepa_ckpt"
+    train_res = runner.invoke(
+        app,
+        [
+            "jepa",
+            "train",
+            "--dataset-dir",
+            str(ds_dir),
+            "--output-dir",
+            str(jepa_dir),
+            "--backend",
+            "oracle",
+            "--epochs",
+            "15",
+            "--canvas-size",
+            "128",
+            "--tile-scales",
+            "32,64",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert train_res.exit_code == 0, train_res.stdout + train_res.stderr
+    assert (jepa_dir / "jepa_manifest.json").is_file()
+    assert (jepa_dir / "jepa_predictor.pt").is_file()
+
+    jepa_score_out = tmp_path / "jepa_scores"
+    score_res = runner.invoke(
+        app,
+        [
+            "jepa",
+            "score",
+            "--jepa-dir",
+            str(jepa_dir),
+            "--image",
+            str(img_path),
+            "--backend",
+            "oracle",
+            "--graph",
+            str(graph_path),
+            "--output-dir",
+            str(jepa_score_out),
+            "--device",
+            "cpu",
+        ],
+    )
+    assert score_res.exit_code == 0, score_res.stdout + score_res.stderr
+    assert (jepa_score_out / "jepa_score_summary.json").is_file()
+
+    # 2. hfor pipeline build & hfor inspect
+    pipe_dir = tmp_path / "pipeline_bundle"
+    pipe_res = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "build",
+            "--dataset-dir",
+            str(ds_dir),
+            "--output-dir",
+            str(pipe_dir),
+            "--backend",
+            "oracle",
+            "--jepa-epochs",
+            "15",
+            "--canvas-size",
+            "128",
+            "--tile-scales",
+            "32,64",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert pipe_res.exit_code == 0, pipe_res.stdout + pipe_res.stderr
+    assert (pipe_dir / "pipeline_manifest.json").is_file()
+
+    inspect_out = tmp_path / "inspect_out"
+    insp_res = runner.invoke(
+        app,
+        [
+            "inspect",
+            "--model-dir",
+            str(pipe_dir),
+            "--image",
+            str(img_path),
+            "--backend",
+            "oracle",
+            "--graph",
+            str(graph_path),
+            "--output-dir",
+            str(inspect_out),
+            "--save-overlay",
+            "--save-panel",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert insp_res.exit_code == 0, insp_res.stdout + insp_res.stderr
+    summary = json.loads((inspect_out / "inspect_summary.json").read_text(encoding="utf-8"))
+    assert summary["object_count"] == 1
+    assert any(inspect_out.glob("*_overlay.png"))
+    assert any(inspect_out.glob("*_panel.png"))
+    inspected_json = next(inspect_out.glob("*_inspected.json"))
+    reloaded_graph = HierarchyGraph.model_validate_json(inspected_json.read_text(encoding="utf-8"))
+    assert reloaded_graph.schema_version == "1.0.0"
+
+    # 3. hfor benchmark (dataset mode)
+    bench_out = tmp_path / "cli_bench"
+    bench_res = runner.invoke(
+        app,
+        [
+            "benchmark",
+            "--mode",
+            "dataset",
+            "--data-dir",
+            str(ds_dir),
+            "--output-dir",
+            str(bench_out),
+            "--image-size",
+            "256",
+            "--canvas-size",
+            "128",
+            "--jepa-epochs",
+            "15",
+            "--no-ablation",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert bench_res.exit_code == 0, bench_res.stdout + bench_res.stderr
+    assert (bench_out / "benchmark_report.json").is_file()
+    assert (bench_out / "benchmark_report.md").is_file()

@@ -19,6 +19,8 @@ import typer
 from pydantic import BaseModel, ConfigDict, Field
 
 from hfor import __version__
+from hfor.anomaly import Pass2AnomalyPipeline, summarize_fused_results
+from hfor.benchmark import BenchmarkConfig, BenchmarkMode, run_benchmark, save_benchmark_report
 from hfor.datasets import (
     RenderConfig,
     generate_dataset,
@@ -36,6 +38,13 @@ from hfor.embeddings import (
     MultiScalePatchConfig,
     build_encoder,
 )
+from hfor.jepa import (
+    JepaConfig,
+    JepaPredictorArch,
+    JepaPredictorRunner,
+    JepaTrainConfig,
+    train_jepa_predictor,
+)
 from hfor.localization import (
     CanonicalizeConfig,
     GroundingDinoSam2Config,
@@ -43,6 +52,7 @@ from hfor.localization import (
     HierarchicalLocalizer,
     LocalizationBackend,
     LocalizationPipelineConfig,
+    LocalizedObjectResult,
     NeuralFpnConfig,
     NeuralFpnDetector,
     NeuralFpnTrainConfig,
@@ -67,6 +77,11 @@ from hfor.runtime import (
     run_torch_smoke,
 )
 from hfor.schema.graph import SCHEMA_VERSION, export_json_schema, load_graph, save_graph
+from hfor.viz import (
+    render_canonical_diagnostic_panel,
+    render_scene_overlay,
+    save_overlay_rgb,
+)
 
 app = typer.Typer(
     name="hfor",
@@ -88,9 +103,21 @@ bank_app = typer.Typer(
     help="Build and score Pass 2 FAISS nominal memory banks.",
     no_args_is_help=True,
 )
+jepa_app = typer.Typer(
+    name="jepa",
+    help="Train and score Pass 2 PyTorch JEPA latent predictors.",
+    no_args_is_help=True,
+)
+pipeline_app = typer.Typer(
+    name="pipeline",
+    help="Build unified Pass 2 anomaly detection bundles.",
+    no_args_is_help=True,
+)
 app.add_typer(dataset_app, name="dataset")
 app.add_typer(localize_app, name="localize")
 app.add_typer(bank_app, name="bank")
+app.add_typer(jepa_app, name="jepa")
+app.add_typer(pipeline_app, name="pipeline")
 
 
 class HealthReport(BaseModel):
@@ -802,3 +829,499 @@ def score_bank_command(
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(summary_payload, indent=2))
+
+
+def _localize_nominal_dataset(
+    dataset_dir: Path,
+    *,
+    resolved_loc: LocalizationBackend,
+    fpn_weights: Path | None,
+    canvas_size: int,
+    scales: tuple[int, ...],
+    device: str,
+) -> list[LocalizedObjectResult]:
+    samples = list(iter_dataset(dataset_dir, is_anomalous=False, mode="rgb"))
+    if not samples:
+        samples = list(iter_dataset(dataset_dir, mode="rgb"))
+    if not samples:
+        msg = f"No samples found in dataset directory '{dataset_dir}'."
+        raise ValueError(msg)
+
+    pipeline_cfg = LocalizationPipelineConfig(
+        backend=resolved_loc,
+        canonicalize=CanonicalizeConfig(canvas_size=canvas_size),
+        tiling=TilingConfig(scales=scales),
+    )
+    shared_detector: RegionDetector | None = None
+    if resolved_loc != LocalizationBackend.ORACLE:
+        shared_detector = _resolve_detector(
+            resolved_loc,
+            weights=fpn_weights,
+            sam_weights=None,
+            graph=None,
+            device=device,
+        )
+
+    localized_objects: list[LocalizedObjectResult] = []
+    for sample in samples:
+        detector = (
+            OracleMaskDetector.from_graph(sample.record.expected_graph)
+            if shared_detector is None
+            else shared_detector
+        )
+        localizer = HierarchicalLocalizer(detector, config=pipeline_cfg)
+        scene = localizer.localize_scene(
+            sample.image,
+            source_image_id=sample.record.sample_id,
+        )
+        localized_objects.extend(scene.objects)
+
+    if not localized_objects:
+        msg = (
+            f"No parent objects detected across {len(samples)} sample(s) using backend "
+            f"'{resolved_loc.value}'."
+        )
+        raise ValueError(msg)
+    return localized_objects
+
+
+@jepa_app.command("train")
+def train_jepa_command(
+    dataset_dir: Annotated[
+        Path,
+        typer.Option("--dataset-dir", help="Dataset directory containing manifest.json."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Directory to write jepa_manifest.json & weights."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for neural_fpn."),
+    ] = None,
+    encoder: Annotated[
+        str,
+        typer.Option("--encoder", help="Embedding encoder: multiscale_patch or dinov2."),
+    ] = EmbeddingBackend.MULTISCALE_PATCH.value,
+    dinov2_model: Annotated[
+        str,
+        typer.Option("--dinov2-model", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    checkpoint: Annotated[
+        Path | None,
+        typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
+    ] = None,
+    arch: Annotated[
+        str,
+        typer.Option("--arch", help="JEPA predictor architecture: transformer or mlp."),
+    ] = JepaPredictorArch.TRANSFORMER.value,
+    epochs: Annotated[
+        int,
+        typer.Option("--epochs", min=1, max=1000, help="JEPA training epochs."),
+    ] = 80,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=2048, help="Canonical parent crop size."),
+    ] = 256,
+    tile_scales: Annotated[
+        str,
+        typer.Option("--tile-scales", help="Comma-separated canonical tile sizes (e.g. 64,128)."),
+    ] = "64,128",
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Train and calibrate a Pass 2 PyTorch JEPA latent predictor from nominal samples."""
+    try:
+        resolved_loc = LocalizationBackend(backend)
+        resolved_enc = EmbeddingBackend(encoder)
+        resolved_arch = JepaPredictorArch(arch)
+        scales = _parse_tile_scales(tile_scales)
+        localized = _localize_nominal_dataset(
+            dataset_dir,
+            resolved_loc=resolved_loc,
+            fpn_weights=fpn_weights,
+            canvas_size=canvas_size,
+            scales=scales,
+            device=device,
+        )
+        emb_cfg = EmbeddingConfig(
+            backend=resolved_enc,
+            dinov2=Dinov2Config(
+                model_name=dinov2_model,
+                checkpoint_path=checkpoint,
+                pretrained=checkpoint is not None,
+                device=device,
+            ),
+            multiscale_patch=MultiScalePatchConfig(device=device),
+        )
+        extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+        bundles = [extractor.extract_object(obj) for obj in localized]
+        runner, metrics = train_jepa_predictor(
+            bundles,
+            jepa_config=JepaConfig(arch=resolved_arch, embedding_dim=bundles[0].dim, device=device),
+            train_config=JepaTrainConfig(epochs=epochs, device=device),
+            embedding_config=emb_cfg,
+        )
+        manifest_path = runner.save(output_dir)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload = metrics.model_dump()
+    payload["manifest_path"] = str(manifest_path)
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@jepa_app.command("score")
+def score_jepa_command(
+    jepa_dir: Annotated[
+        Path,
+        typer.Option("--jepa-dir", help="Persisted JEPA directory containing jepa_manifest.json."),
+    ],
+    image: Annotated[
+        Path,
+        typer.Option("--image", help="Path to input RGB image file."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend", help="Localization backend: oracle, neural_fpn, gdino_sam2, yolo_sam2."
+        ),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for localization backend."),
+    ] = None,
+    graph: Annotated[
+        Path | None,
+        typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Optional directory to write scored graphs & JEPA maps."),
+    ] = None,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Score an input image against a persisted Pass 2 JEPA latent predictor."""
+    try:
+        jepa_runner = JepaPredictorRunner.load(jepa_dir, device=device)
+        base_emb_cfg = jepa_runner.manifest.embedding_config or EmbeddingConfig()
+        emb_cfg = _override_embedding_device(base_emb_cfg, device)
+        extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+
+        resolved_loc = LocalizationBackend(backend)
+        image_rgb = load_image_file(image, mode="rgb")
+        detector = _resolve_detector(
+            resolved_loc,
+            weights=fpn_weights,
+            sam_weights=None,
+            graph=graph,
+            device=device,
+        )
+        localizer = HierarchicalLocalizer(
+            detector,
+            config=LocalizationPipelineConfig(backend=resolved_loc),
+        )
+        scene = localizer.localize_scene(image_rgb, source_image_id=image.stem)
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        object_summaries: list[dict[str, object]] = []
+        for obj in scene.objects:
+            _, res = jepa_runner.score_object(obj, extractor)
+            scored_graph = jepa_runner.attach_residuals_to_graph(obj.graph, res)
+            if output_dir is not None:
+                save_graph(scored_graph, output_dir / f"{scored_graph.graph_id}_jepa.json")
+                if res.canonical_jepa_map is not None:
+                    np.save(
+                        output_dir / f"{scored_graph.graph_id}_s_jepa.npy",
+                        res.canonical_jepa_map,
+                    )
+            object_summaries.append(
+                {
+                    "graph_id": scored_graph.graph_id,
+                    "object_class": scored_graph.object_class,
+                    "is_anomalous": res.is_anomalous,
+                    "max_jepa_score": round(res.max_jepa_score, 4),
+                    "mean_jepa_score": round(res.mean_jepa_score, 4),
+                }
+            )
+        summary_payload = {
+            "source_image_id": scene.source_image_id,
+            "jepa_dir": str(jepa_dir),
+            "object_count": len(object_summaries),
+            "objects": object_summaries,
+        }
+        if output_dir is not None:
+            (output_dir / "jepa_score_summary.json").write_text(
+                json.dumps(summary_payload, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(summary_payload, indent=2))
+
+
+@pipeline_app.command("build")
+def build_pipeline_command(
+    dataset_dir: Annotated[
+        Path,
+        typer.Option("--dataset-dir", help="Dataset directory containing manifest.json."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Directory to write unified Pass 2 pipeline bundle."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for neural_fpn."),
+    ] = None,
+    encoder: Annotated[
+        str,
+        typer.Option("--encoder", help="Embedding encoder: multiscale_patch or dinov2."),
+    ] = EmbeddingBackend.MULTISCALE_PATCH.value,
+    dinov2_model: Annotated[
+        str,
+        typer.Option("--dinov2-model", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    checkpoint: Annotated[
+        Path | None,
+        typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
+    ] = None,
+    jepa_epochs: Annotated[
+        int,
+        typer.Option("--jepa-epochs", min=1, max=1000, help="JEPA training epochs."),
+    ] = 80,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=2048, help="Canonical parent crop size."),
+    ] = 256,
+    tile_scales: Annotated[
+        str,
+        typer.Option("--tile-scales", help="Comma-separated canonical tile sizes (e.g. 64,128)."),
+    ] = "64,128",
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Fit and persist a unified Pass 2 pipeline (memory bank + JEPA + structural model)."""
+    try:
+        resolved_loc = LocalizationBackend(backend)
+        resolved_enc = EmbeddingBackend(encoder)
+        scales = _parse_tile_scales(tile_scales)
+        localized = _localize_nominal_dataset(
+            dataset_dir,
+            resolved_loc=resolved_loc,
+            fpn_weights=fpn_weights,
+            canvas_size=canvas_size,
+            scales=scales,
+            device=device,
+        )
+        emb_cfg = EmbeddingConfig(
+            backend=resolved_enc,
+            dinov2=Dinov2Config(
+                model_name=dinov2_model,
+                checkpoint_path=checkpoint,
+                pretrained=checkpoint is not None,
+                device=device,
+            ),
+            multiscale_patch=MultiScalePatchConfig(device=device),
+        )
+        pipeline, jepa_metrics = Pass2AnomalyPipeline.fit_from_localized(
+            localized,
+            embedding_config=emb_cfg,
+            jepa_train_config=JepaTrainConfig(epochs=jepa_epochs, device=device),
+        )
+        manifest_path = pipeline.save(output_dir)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "pipeline_dir": str(output_dir),
+        "manifest_path": str(manifest_path),
+        "object_classes": list(pipeline.memory_bank.object_classes),
+        "object_count": len(localized),
+        "jepa_metrics": jepa_metrics.model_dump(),
+    }
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@app.command("inspect")
+def inspect_command(
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Persisted Pass 2 pipeline directory."),
+    ],
+    image: Annotated[
+        Path,
+        typer.Option("--image", help="Path to input RGB image file."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend", help="Localization backend: oracle, neural_fpn, gdino_sam2, yolo_sam2."
+        ),
+    ] = LocalizationBackend.ORACLE.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional checkpoint path for localization backend."),
+    ] = None,
+    graph: Annotated[
+        Path | None,
+        typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Optional directory to write graphs & overlays."),
+    ] = None,
+    save_overlay: Annotated[
+        bool,
+        typer.Option(
+            "--save-overlay/--no-save-overlay", help="Render spatial residual overlay PNG."
+        ),
+    ] = True,
+    save_panel: Annotated[
+        bool,
+        typer.Option("--save-panel/--no-save-panel", help="Render canonical 4-panel strip PNG."),
+    ] = False,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Run end-to-end Pass 2 fused micro-anomaly inspection on an input image."""
+    try:
+        pipeline = Pass2AnomalyPipeline.load(model_dir, device=device)
+        resolved_loc = LocalizationBackend(backend)
+        image_rgb = load_image_file(image, mode="rgb")
+        detector = _resolve_detector(
+            resolved_loc,
+            weights=fpn_weights,
+            sam_weights=None,
+            graph=graph,
+            device=device,
+        )
+        localizer = HierarchicalLocalizer(
+            detector,
+            config=LocalizationPipelineConfig(
+                backend=resolved_loc,
+                canonicalize=CanonicalizeConfig(canvas_size=pipeline.canvas_size),
+                tiling=TilingConfig(scales=pipeline.tile_scales or (64, 128)),
+            ),
+        )
+        localized_list, fused_list = pipeline.inspect_scene(
+            image_rgb,
+            localizer,
+            source_image_id=image.stem,
+        )
+        summary_payload = dict(summarize_fused_results(fused_list))
+        summary_payload["source_image_id"] = image.stem
+        summary_payload["model_dir"] = str(model_dir)
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for loc, res in zip(localized_list, fused_list, strict=True):
+                save_graph(res.graph, output_dir / f"{res.graph.graph_id}_inspected.json")
+                if save_panel:
+                    panel = render_canonical_diagnostic_panel(loc, res)
+                    save_overlay_rgb(panel, output_dir / f"{res.graph.graph_id}_panel.png")
+            if save_overlay:
+                overlay = render_scene_overlay(
+                    image_rgb,
+                    fused_list,
+                    parent_masks=[loc.parent_mask for loc in localized_list],
+                )
+                save_overlay_rgb(overlay, output_dir / f"{image.stem}_overlay.png")
+            (output_dir / "inspect_summary.json").write_text(
+                json.dumps(summary_payload, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(summary_payload, indent=2))
+
+
+@app.command("benchmark")
+def benchmark_command(
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode", help="Benchmark mode: synthetic, stress, multi_object, dataset, all."
+        ),
+    ] = BenchmarkMode.ALL.value,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+    ] = LocalizationBackend.ORACLE.value,
+    encoder: Annotated[
+        str,
+        typer.Option("--encoder", help="Embedding encoder: multiscale_patch or dinov2."),
+    ] = EmbeddingBackend.MULTISCALE_PATCH.value,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Dataset directory for dataset/all benchmark modes."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Optional directory to write JSON & Markdown reports."),
+    ] = None,
+    image_size: Annotated[
+        int,
+        typer.Option("--image-size", min=256, max=2048, help="Synthetic benchmark image size."),
+    ] = 512,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=1024, help="Canonical parent canvas size."),
+    ] = 256,
+    jepa_epochs: Annotated[
+        int,
+        typer.Option("--jepa-epochs", min=5, max=500, help="JEPA training epochs."),
+    ] = 80,
+    run_ablation: Annotated[
+        bool,
+        typer.Option("--ablation/--no-ablation", help="Run single-modality ablation table."),
+    ] = True,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Run Pass 2 vs. Pass 1 benchmarks across synthetic, stress, multi-object, and /data."""
+    try:
+        cfg = BenchmarkConfig(
+            mode=BenchmarkMode(mode),
+            backend=LocalizationBackend(backend),
+            encoder=EmbeddingBackend(encoder),
+            image_size=image_size,
+            canvas_size=canvas_size,
+            jepa_epochs=jepa_epochs,
+            run_ablation=run_ablation,
+            device=device,
+        )
+        report = run_benchmark(cfg, data_dir=data_dir)
+        if output_dir is not None:
+            save_benchmark_report(report, output_dir)
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(report.model_dump_json(indent=2))
