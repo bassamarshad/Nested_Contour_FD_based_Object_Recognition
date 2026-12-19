@@ -26,7 +26,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 ## 3. Current Active Phase
 
 - **Active Branch**: `secondpass`
-- **Current Active Phase**: `Phase 4 Complete (Pass 2 Complete)`
+- **Current Active Phase**: `Phase 5 Complete`
 
 ---
 
@@ -39,3 +39,4 @@ Both branches are **clean orphan branches** with zero code imported from `master
 | **Phase 2** | Neural Parent/Child Localization, Pose Canonicalization & High-Res Patch Tiling | `done` | Neural parent/child detectors (`neural_fpn`, `gdino_sam2`, `yolo_sam2`, `oracle`), containment tree builder, invertible canonical parent frame alignment, and high-resolution multi-scale patch tiling inside parent masks |
 | **Phase 3** | Dense Self-Supervised Visual Embeddings & FAISS Nominal Memory Bank | `done` | `timm` DINOv2/reg4 & offline `MultiScalePatchEncoder` dense node/sub-patch/tile embeddings (`EmbeddingRef`), per-archetype/slot/spatial-patch `faiss-cpu` nominal memory bank, LOO calibration, and $S_{\text{mem}}$ scoring + heatmaps |
 | **Phase 4** | PyTorch JEPA Latent Predictor, Fused Scoring, Residual Heatmaps & Benchmarks | `done` | PyTorch JEPA predictor $(z_{\text{parent}}, z_{\text{context}}, \Delta p) \rightarrow \hat{z}_{\text{child}}$ (`JepaResidual`, $S_{\text{JEPA}}$), fused scoring ($S_{\text{mem}} + S_{\text{JEPA}} + S_{\text{struct}}$), spatial residual heatmaps, and Pass 2 vs. Pass 1 cross-host benchmarks |
+| **Phase 5** | Pretrained Multi-Layer DINOv2 ViT-S/14, Micro-Appearance Localization & End-to-End Neural Localizer Benchmarks | `done` | Multi-layer DINOv2 (`feature_layers=(-4, -1)`) + offline `/models:ro` caching (`hfor models cache-dinov2`), vectorized spatially-grounded sub-patch FAISS bank, connected-component defect box localization (`localized_defect_bboxes`), isotropic child-PCA neural canonicalization, two-pass `NeuralFpnDetector` crop refinement, and `hfor benchmark-compare` cross-host matrix (`100.0%` TPR / `0.0%` FPR / `100.0%` F1 on RTX 4070 CUDA with `oracle + dinov2 (-4,-1)`) |
