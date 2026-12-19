@@ -8,7 +8,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from hfor.datasets.loader import render_node_masks
-from hfor.localization.hierarchy import mask_to_contour_and_pose
 from hfor.localization.types import DetectedRegion, LocalizationBackend, RegionRole
 from hfor.schema.graph import HierarchyGraph
 
@@ -35,17 +34,16 @@ class OracleMaskDetector:
             mask = masks[node.node_id]
             role: RegionRole = "parent" if node.parent_id is None else "child"
             label = graph.object_class if node.parent_id is None else node.class_label
-            contour_pts, bbox, pose, _ = mask_to_contour_and_pose(mask, min_area=4.0)
             regions.append(
                 DetectedRegion(
                     region_id=node.node_id,
                     class_label=label,
                     role=role,
                     confidence=confidence,
-                    bbox=bbox,
+                    bbox=node.bbox,
                     mask=mask,
-                    contour_points=contour_pts,
-                    pose=pose,
+                    contour_points=node.contour_points,
+                    pose=node.pose,
                     slot_hint=node.slot_id,
                 )
             )

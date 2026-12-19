@@ -30,16 +30,16 @@ src/hfor/
 ├── __init__.py          # Package metadata (v0.2.0) & public exports
 ├── py.typed             # PEP 561 typed package marker
 ├── runtime.py           # Phase 0: CUDA/CPU device detection, PyTorch, FAISS & schema smoke checks
-├── cli.py               # Phase 0/1/2/3: Typer CLI (`version`, `health`, `schema`, `dataset`, `localize`, `bank`)
+├── cli.py               # Phase 0-4: Typer CLI (`version`, `health`, `schema`, `dataset`, `localize`, `bank`, `jepa`, `pipeline`, `inspect`, `benchmark`)
 ├── schema/              # Shared v1.0.0: Canonical Pydantic parent-child graph & dataset contracts
 ├── datasets/            # Phase 1: Textured/cluttered RGB synthetic, multi-object & appearance/JEPA datasets
 ├── localization/        # Phase 2: Neural parent/child detection, masks, pose canonicalization & tiling
 ├── embeddings/          # Phase 3: Dense DINOv2 & offline multi-scale encoders + hierarchical extractors
 ├── memory_bank/         # Phase 3: Per-archetype/slot/sub-patch/tile FAISS nominal memory bank & S_mem scoring
-├── jepa/                # Phase 4 (planned): PyTorch JEPA predictor, training loop & JepaResidual scoring
-├── anomaly/             # Phase 4 (planned): Fused (S_mem + S_JEPA + S_struct) scorer
-├── viz/                 # Phase 4 (planned): Spatial residual heatmap & bounding-box anomaly overlays
-└── benchmark/           # Phase 4 (planned): Pass 2 vs. Pass 1 cross-host evaluation suite
+├── jepa/                # Phase 4: PyTorch JEPA predictor, training loop & JepaResidual scoring
+├── anomaly/             # Phase 4: Structural hierarchy delta & fused (S_mem + S_JEPA + S_struct) pipeline
+├── viz/                 # Phase 4: Pure-OpenCV RGB spatial residual heatmap & bounding-box overlays
+└── benchmark/           # Phase 4: Pass 2 vs. Pass 1 cross-host evaluation suite
 ```
 
 ---
@@ -122,3 +122,12 @@ src/hfor/
    - `FaissNominalMemoryBank` maintains per-archetype `parent_index`, `slot_indices` + `slot_patch_indices` (calibrated via top-3 mean sub-patch LOO distances), `depth_indices` fallback, and spatially grounded `patch_indices` (using `IndexFlatL2` over `[z, spatial_pos_weight * dx, spatial_pos_weight * dy]` candidate selection followed by exact appearance distance).
    - Defaults to `k_neighbors=1` (PatchCore-style multi-colorway nearest-neighbor matching preventing cross-colorway LOO threshold inflation on small banks) and pure-NumPy canonical geometric slot matching (`match_nodes_to_slots`, zero `scipy` dependency) when `node.slot_id is None`.
    - Persists read-only-safe directories (`bank_manifest.json` + `indices/**/*.faiss` + `.npy`) verified under `/models:ro` via `hfor bank build` and `hfor bank score`.
+
+
+## 9. Phase 4 Resolved Defaults & Decisions
+
+- **Hierarchical JEPA Predictor (`src/hfor/jepa/`)**: Implemented `HierarchicalJepaPredictor` supporting both `"transformer"` (cross-attention over parent token, Fourier-encoded geometric delta $\Delta p$, and sibling context tokens) and `"mlp"` heads, trained with Smooth-L1 + Cosine + VICReg variance/covariance regularization (`compute_jepa_loss`) and persisted via `weights_only=True` state dicts + JSON manifest (`JepaManifest`). Calibration uses MAD-only `robust_scale` capped at `1.80` with a global `min(p95 * 1.15, 0.35)` floor so small validation splits (`val_per_archetype = 3`) do not saturate above the unit-sphere L2 bound (`2.0`).
+- **Structural Delta & Ground-Truth Canonical Pose Preservation (`src/hfor/anomaly/structural.py`, `src/hfor/localization/oracle.py`)**: `OracleMaskDetector.from_graph` preserves ground-truth `node.bbox`, `node.pose`, and `node.contour_points` from `HierarchyGraph` instead of re-running `minAreaRect` on isotropic parents (`octagonal_sign`, `circular_badge`). `_compare_radial_profiles` applies 72-bin contour radial cross-correlation with a `0.015` RMSE symmetry tie-break margin to stabilize rotational matching on 4-fold nominal shapes (`core_star`).
+- **Fused Anomaly Scorer (`src/hfor/anomaly/scorer.py`, `FusedScorerConfig`)**: Combines calibrated $S_{\text{mem}}$, $S_{\text{JEPA}}$, and $S_{\text{struct}}$ with defaults `fused_threshold=1.0`, `mem_trigger=1.25`, `jepa_trigger=1.0`, `struct_trigger=1.0`; tile-level memory overrides check `ts.normalized_score >= cfg.mem_trigger` consistently with node-level triggers.
+- **Spatial Residual Heatmaps (`src/hfor/viz/`)**: Pure-OpenCV RGB-internal (`RGB -> BGR` only at `cv2.imencode`/`cv2.imwrite` I/O boundary) rendering of tile residual heatmaps, localized defect bounding boxes, and canonical slot diagnostic panels.
+- **Out-of-Distribution Clutter Benchmarking (`src/hfor/benchmark/`)**: `run_benchmark` trains a dedicated disjoint `stress_pipeline` on `RenderConfig.cluttered_stress()` nominal renders (`low_contrast_mode=True`) rather than scoring low-contrast renders against a `nominal_textured`-only model, plus compares `S_mem only`, `S_JEPA only`, `S_struct only`, and `Fused` modalities alongside verified Pass 1 cross-host baselines.
