@@ -18,8 +18,8 @@
 
 ## Execution Nuances & Deviations
 
-- **Tile-Level Trigger Consistency & Memory Threshold (`src/hfor/anomaly/scorer.py`, `types.py`)**: Initially, node-level triggers used `mem_trigger = 1.20` while tile-level overrides still checked `ts.is_anomalous` (`>= 1.0`), causing nominal samples (`nom_rectangular_plate_3` at `1.13`, `nom_circular_badge_2` at `1.221`) to trigger false positives (`16.67%` FPR). Aligning tile overrides to `ts.normalized_score >= cfg.mem_trigger` and raising default `mem_trigger` to `1.25` (with `fused_threshold = 1.0`) reduced `synthetic_nominal_textured` FPR to `5.56%` while holding `93.75%` TPR (`95.74%` F1).
-- **JEPA MAD Calibration**: Validation std on 3-sample splits inflated per-archetype calibration thresholds above the unit-vector L2 ceiling (`2.0`); switching to MAD-only `robust_scale` capped at `1.80` with a `min(global_stats.p95 * 1.15, 0.35)` floor stabilized `jepa_context_mismatch` detection (`100.0%` detection in fused mode).
+- **Tile-Level Trigger Consistency & Memory Threshold (`src/hfor/anomaly/scorer.py`, `types.py`)**: Initially, node-level triggers used `mem_trigger = 1.20` while tile-level overrides checked `ts.is_anomalous` (`>= 1.0`), causing nominal samples (`nom_rectangular_plate_3` at `1.13`, `nom_circular_badge_2` at `1.221`) to trigger false positives (`16.67%` FPR). Aligning tile overrides to `ts.normalized_score >= cfg.mem_trigger` and raising default `mem_trigger` to `1.25` (with `fused_threshold = 1.0`) reduced `synthetic_nominal_textured` FPR to `5.56%` while holding `93.75%` TPR (`95.74%` F1).
+- **JEPA MAD Calibration & CUDA Test Split (`src/hfor/jepa/predictor.py`, `tests/test_jepa.py`)**: Validation `std` on small splits inflated thresholds above the unit-vector L2 ceiling (`2.0`); switching to MAD-only `robust_scale` capped at `1.80` with a `min(global_stats.p95 * 1.15, 0.35)` floor stabilized `jepa_context_mismatch` separation (`100.0%` detection in fused mode). Similarly, `test_jepa_cuda_training_and_scoring_parity` initially ran `20` epochs on `6` auto-held-out bundles (which over-estimated validation residual spread under CUDA kernels) and was updated to a `9` train / `3` val split at `80` epochs plus nominal vs. mismatch separation and CUDA-to-CPU weight reload parity checks.
 - **Disjoint Stress Split Fit**: `RenderConfig.cluttered_stress()` enables `low_contrast_mode=True` (55% RGB blend toward parent), which is out-of-distribution relative to `nominal_textured`; `run_benchmark` fits a separate nominal `stress_pipeline` on disjoint `train_seed + 3000` renders, achieving `0.00%` FPR and `93.33%` F1.
 
 ## Dead Ends (Do Not Repeat)
@@ -27,31 +27,49 @@
 - Do NOT run `minAreaRect` on isotropic parents (`octagonal_sign`, `circular_badge`) inside `OracleMaskDetector.from_graph` — preserve `HierarchyGraph` node pose/bbox/contour_points.
 - Do NOT use `ts.is_anomalous` (`>= 1.0`) directly in `FusedAnomalyScorer` when `cfg.mem_trigger > 1.0`.
 - Do NOT evaluate `cluttered_stress` (`low_contrast_mode=True`) against a model fitted exclusively on `nominal_textured`.
+- Do NOT calibrate JEPA thresholds with 6 auto-split samples across 3 colorways (only 1 sample per colorway remains in `holdout_train` for two colorways).
 
 ## Verification Evidence
 
-### Local WSL2 CPU Host
+### Cross-Host Build, Lint & Test Gates
 
-- `make format && make lint && make test`:
-  - `54 files already formatted`, Ruff `All checks passed!`, `mypy --strict` `Success: no issues found in 54 source files`.
-  - `pytest`: `47 passed, 2 skipped in 362.49s` (`tests/test_embeddings.py` CUDA test skipped, `tests/test_jepa.py` CUDA test skipped; `90%` total coverage across `6853` statements).
-- `make build-app && make health && make verify-hardened`:
-  - `hfor-p2-runtime:local` built cleanly (`torch 2.16.0+cpu`, `timm 1.0.32`, `faiss 1.16.1`, `opencv 4.14.0`, `pydantic 2.14.4`).
-  - Read-only rootfs hardened checks (`version`, `schema`, `dataset inspect`, `localize run`, `bank score`, `pipeline build`, `inspect --save-overlay --save-panel`, `benchmark --mode dataset`) exited `0`.
-- Full WSL2 CPU Benchmark (`hfor benchmark --mode all`, `oracle`, `multiscale_patch`):
-  - **Fit Time**: `44979.5 ms`
-  - **`synthetic_nominal_textured`** (`18` nominal / `48` anomalous): TPR `93.75%`, FPR `5.56%`, Precision `97.83%`, F1 `95.74%`, Archetype Acc `100.00%`, Slot Recall `100.00%`, Mean Latency `749.19 ms` (`1.33 FPS`, p95 `850.45 ms`).
-  - **`cluttered_stress`** (`9` nominal / `24` anomalous): TPR `87.50%`, FPR `0.00%`, Precision `100.00%`, F1 `93.33%`, Archetype Acc `100.00%`, Slot Recall `100.00%`, Mean Latency `741.93 ms` (`1.35 FPS`, p95 `824.77 ms`).
-  - **`multi_object`** (`3` scenes / `9` objects): Count Acc `100.0%`, Class Acc `100.0%`, Anomaly Acc `88.89%`, Mean Latency `2149.91 ms`/scene (`716.64 ms`/obj).
-  - **Modality Ablation**: `S_mem only` (`64.6%` TPR / `5.6%` FPR / `77.5%` F1), `S_JEPA only` (`14.6%` TPR / `0.0%` FPR / `25.5%` F1), `S_struct only` (`75.0%` TPR / `0.0%` FPR / `85.7%` F1), `Fused` (`93.8%` TPR / `5.6%` FPR / `95.7%` F1).
+- **Local WSL2 CPU Host**:
+  - Full suite (prior to the `tests/test_jepa.py` CUDA-only test edit): `make format && make lint && make test` -> `54 files already formatted`, Ruff `All checks passed!`, `mypy --strict` `Success: no issues found in 54 source files`, `pytest` `47 passed, 2 skipped in 362.49s` (`90%` coverage across `6853` statements).
+  - Post-edit on `tests/test_jepa.py`: `make format && make lint && docker compose run --rm test pytest tests/test_jepa.py` -> `All checks passed!`, `Success: no issues found in 54 source files`, `3 passed, 1 skipped in 36.94s`.
+  - Container runtime & hardened read-only check: `make build-app && make health && make verify-hardened` -> exited `0` (`torch 2.16.0+cpu`, `timm 1.0.32`, `faiss 1.16.1`).
+- **Remote Pop!_OS RTX 4070 GPU Host (`xxx@100.100.1.1`)** (after final code/test edit):
+  - `make build-gpu && make check-gpu`:
+    - `54 files already formatted`, Ruff `All checks passed!`, `mypy --strict` `Success: no issues found in 54 source files`.
+    - `pytest`: **`49 passed in 262.42s`** (`0` skipped; CUDA DINOv2 + CUDA JEPA parity tests executed on `NVIDIA GeForce RTX 4070 Laptop GPU`, CUDA `12.6`, `7805` MB VRAM, `torch 2.14.1+cu126`).
+  - `make verify-hardened-gpu`: exited `0` (`torch_smoke_device: cuda:0`, read-only `/app`, `pipeline build`, `inspect --save-overlay --save-panel`, `benchmark --mode dataset`).
 
-### Remote Pop!_OS RTX 4070 GPU Host (`xxx@100.100.1.1`)
+### Pass 2 Cross-Host & Pass 1 Baseline Comparison (`hfor benchmark --mode all`, `oracle`, `multiscale_patch`)
 
-- Pending execution in Step 8 (will be updated immediately upon completion).
+| System / Split | Host / Device | TPR | FPR | F1 | Fit Time | Mean Latency / Object | Throughput | Peak VRAM |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Pass 2 (`synthetic_nominal_textured`, 18/48)** | **WSL2 CPU (`cpu`)** | `93.75%` | `5.56%` | `95.74%` | `44979.5 ms` | `749.19 ms` (`p95 850.45 ms`) | `1.33 FPS` | — |
+| **Pass 2 (`synthetic_nominal_textured`, 18/48)** | **Pop!_OS GPU (`cuda:0`, RTX 4070)** | `93.75%` | `5.56%` | `95.74%` | `10393.8 ms` | `109.59 ms` (`p95 133.97 ms`) | `9.12 FPS` | `287.71 MB` |
+| **Pass 2 (`cluttered_stress`, 9/24)** | **WSL2 CPU (`cpu`)** | `87.50%` | `0.00%` | `93.33%` | (disjoint stress fit) | `741.93 ms` (`p95 824.77 ms`) | `1.35 FPS` | — |
+| **Pass 2 (`cluttered_stress`, 9/24)** | **Pop!_OS GPU (`cuda:0`, RTX 4070)** | `87.50%` | `0.00%` | `93.33%` | (disjoint stress fit) | `115.51 ms` (`p95 128.58 ms`) | `8.66 FPS` | `293.29 MB` |
+| **Pass 2 (`multi_object`, 3 scenes / 9 objs)** | **WSL2 CPU (`cpu`)** | Count `100%` | Class `100%` | Anom `88.9%` | — | `716.64 ms`/obj (`2149.91 ms`/scene) | — | — |
+| **Pass 2 (`multi_object`, 3 scenes / 9 objs)** | **Pop!_OS GPU (`cuda:0`, RTX 4070)** | Count `100%` | Class `100%` | Anom `88.9%` | — | `126.47 ms`/obj (`379.42 ms`/scene) | — | — |
+| Pass 1 (`firstpass`, clean/geometric only) | WSL2 CPU | `97.22%` | `0.00%` | `98.59%` | — | `51.51 ms` (`140.32 ms` multi) | `19.4 FPS` | — |
+| Pass 1 (`firstpass`, clean/geometric only) | Pop!_OS CPU | `97.22%` | `0.00%` | `98.59%` | — | `44.70 ms` (`120.77 ms` multi) | `22.4 FPS` | — |
+
+### Modality Ablation (`synthetic_nominal_textured`, GPU Run)
+
+| Modality | Overall TPR | FPR | F1 | Pass 1 Geom TPR | Appearance TPR | JEPA Mismatch TPR |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S_mem only` | `64.6%` | `5.6%` | `77.5%` | `61.1%` | `50.0%` | `100.0%` |
+| `S_JEPA only` | `16.7%` | `0.0%` | `28.6%` | `13.9%` | `0.0%` | `50.0%` |
+| `S_struct only` | `75.0%` | `0.0%` | `85.7%` | `100.0%` | `0.0%` | `0.0%` |
+| `Fused (S_mem + S_JEPA + S_struct)` | `93.8%` | `5.6%` | `95.7%` | `100.0%` | `50.0%` | `100.0%` |
+
+*(Pass 1 geometric TPR is `100.0%`, `jepa_context_mismatch` detection is `100.0%`, `archetype_accuracy` is `100.0%`, and `nominal_slot_recall` is `100.0%` on both hosts.)*
 
 ## Next Phase Handoff
 
-- **Immediate Entry Point**: Pass 2 (`secondpass`) Phases 0–4 are complete cleanly inside Docker containers. Future work (optional optimization phase) should inspect `appearance_defect` recall under `low_contrast_mode=True` and evaluate DINOv2 ViT-S/14 CUDA inference throughput vs. `multiscale_patch`.
+- **Immediate Entry Point**: Pass 2 (`secondpass`) Phases 0–4 are complete cleanly inside Docker containers and verified on both WSL2 CPU and Pop!_OS RTX 4070 CUDA hosts. Any future optimization work should inspect `appearance_defect` recall under `low_contrast_mode=True` and evaluate DINOv2 ViT-S/14 CUDA inference throughput vs. `multiscale_patch`.
 - **Key Files to Read**:
   - [`docs/master_plan.md`](../../master_plan.md)
   - [`docs/architecture.md`](../../architecture.md)
