@@ -238,10 +238,10 @@ def test_jepa_training_context_mismatch_separation_and_persistence(tmp_path: Pat
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU parity test")
-def test_jepa_cuda_training_and_scoring_parity() -> None:
+def test_jepa_cuda_training_and_scoring_parity(tmp_path: Path) -> None:
     emb_cfg, extractor = _make_extractor(dim=192)
     arch = get_archetype(AssemblyType.OCTAGONAL_SIGN)
-    bundles = [
+    train_bundles = [
         extractor.extract_object(
             _localize_sample(
                 AssemblyType.OCTAGONAL_SIGN,
@@ -249,16 +249,35 @@ def test_jepa_cuda_training_and_scoring_parity() -> None:
                 colorway_id=arch.colorways[i % len(arch.colorways)].colorway_id,
             )
         )
-        for i in range(6)
+        for i in range(9)
+    ]
+    val_bundles = [
+        extractor.extract_object(
+            _localize_sample(
+                AssemblyType.OCTAGONAL_SIGN,
+                seed=450 + i,
+                colorway_id=arch.colorways[i % len(arch.colorways)].colorway_id,
+            )
+        )
+        for i in range(3)
     ]
     runner_gpu, metrics_gpu = train_jepa_predictor(
-        bundles,
+        train_bundles,
+        val_bundles=val_bundles,
         jepa_config=JepaConfig(embedding_dim=192, hidden_dim=128, ffn_dim=256, device="cuda:0"),
-        train_config=JepaTrainConfig(epochs=20, seed=42, device="cuda:0"),
+        train_config=JepaTrainConfig(epochs=80, seed=42, device="cuda:0"),
         embedding_config=emb_cfg,
     )
     assert "cuda" in metrics_gpu.device
     assert metrics_gpu.peak_vram_mb is not None and metrics_gpu.peak_vram_mb > 0.0
+
+    nom_loc = _localize_sample(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=490,
+        colorway_id="safety_crimson",
+    )
+    _, nom_gpu = runner_gpu.score_object(nom_loc, extractor)
+    assert not nom_gpu.is_anomalous
 
     mismatch_loc = _localize_sample(
         AssemblyType.OCTAGONAL_SIGN,
@@ -269,4 +288,11 @@ def test_jepa_cuda_training_and_scoring_parity() -> None:
     )
     _, res_gpu = runner_gpu.score_object(mismatch_loc, extractor)
     assert np.isfinite(res_gpu.max_jepa_score)
+    assert res_gpu.max_jepa_score > nom_gpu.max_jepa_score
     assert res_gpu.is_anomalous
+
+    save_dir = tmp_path / "jepa_cuda_model"
+    runner_gpu.save(save_dir)
+    runner_cpu = JepaPredictorRunner.load(save_dir, device="cpu")
+    _, res_cpu = runner_cpu.score_object(mismatch_loc, extractor)
+    assert res_gpu.max_jepa_score == pytest.approx(res_cpu.max_jepa_score, rel=1e-4, abs=1e-4)
