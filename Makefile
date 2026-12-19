@@ -1,7 +1,8 @@
 COMPOSE_GPU := docker compose -f docker-compose.yml -f docker-compose.gpu.yml
 
 .PHONY: build build-dev build-app lint format test health verify-hardened benchmark shell check clean \
-        build-gpu lint-gpu test-gpu health-gpu verify-hardened-gpu benchmark-gpu shell-gpu check-gpu
+        build-gpu lint-gpu test-gpu health-gpu verify-hardened-gpu benchmark-gpu \
+        cache-dinov2-gpu benchmark-dinov2-gpu benchmark-fpn-gpu benchmark-matrix-gpu shell-gpu check-gpu
 
 build:
 	docker compose build dev app
@@ -81,6 +82,19 @@ verify-hardened-gpu:
 
 benchmark-gpu:
 	$(COMPOSE_GPU) run --rm dev hfor benchmark --mode all --device cuda:0 --output-dir /tmp/hfor_benchmark
+
+cache-dinov2-gpu:
+	mkdir -p /tmp/hfor_models
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_models:/models dev hfor models cache-dinov2 --model-name vit_small_patch14_dinov2.lvd142m --output-dir /models
+
+benchmark-dinov2-gpu:
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_models:/models:ro dev hfor benchmark --mode all --backend oracle --encoder dinov2 --dinov2-pretrained --device cuda:0 --output-dir /tmp/hfor_benchmark_dinov2
+
+benchmark-fpn-gpu:
+	$(COMPOSE_GPU) run --rm dev hfor benchmark --mode all --backend neural_fpn --encoder multiscale_patch --device cuda:0 --output-dir /tmp/hfor_benchmark_fpn
+
+benchmark-matrix-gpu:
+	$(COMPOSE_GPU) run --rm -v /tmp/hfor_models:/models:ro dev hfor benchmark-compare --mode all --device cuda:0 --output-dir /tmp/hfor_benchmark_matrix
 
 shell-gpu:
 	$(COMPOSE_GPU) run --rm dev

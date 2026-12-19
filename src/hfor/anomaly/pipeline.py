@@ -214,6 +214,7 @@ class Pass2AnomalyPipeline:
             canonical_jepa_map=fused.canonical_jepa_map,
             canonical_struct_map=fused.canonical_struct_map,
             anomalous_tile_bboxes=fused.anomalous_tile_bboxes,
+            localized_defect_bboxes=fused.localized_defect_bboxes,
             timing_ms=final_timing,
         )
 

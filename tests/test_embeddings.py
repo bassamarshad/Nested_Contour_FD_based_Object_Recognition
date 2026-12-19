@@ -275,3 +275,93 @@ def test_dinov2_cuda_amp_parity() -> None:
     assert np.isfinite(out_gpu.patch_grids).all()
     cos_sim = float(np.sum(out_cpu.global_tokens[0] * out_gpu.global_tokens[0]))
     assert cos_sim > 0.99
+
+
+def test_dinov2_feature_layers_and_node_patch_metadata() -> None:
+    cfg = Dinov2Config(
+        model_name="vit_small_patch14_dinov2.lvd142m",
+        input_size=196,
+        pretrained=False,
+        device="cpu",
+        feature_layers=(-4, -1),
+        init_seed=19,
+    )
+    encoder = TimmDinov2Encoder(cfg)
+    assert encoder.layer == "layers_-4_-1"
+
+    rng = np.random.default_rng(31)
+    img = rng.integers(0, 255, size=(196, 196, 3), dtype=np.uint8)
+    out = encoder.encode_batch([img])
+    assert out.global_tokens.shape == (1, 384)
+    assert out.patch_grids.shape == (1, 14, 14, 384)
+    assert np.allclose(np.linalg.norm(out.global_tokens, axis=-1), 1.0, atol=1e-5)
+    assert np.allclose(np.linalg.norm(out.patch_grids, axis=-1), 1.0, atol=1e-5)
+
+    with pytest.raises(ValidationError):
+        Dinov2Config(feature_layers=())
+
+    # Sub-patch node-local positions & canonical bboxes
+    _, localized = _localize_sample(AssemblyType.OCTAGONAL_SIGN, seed=14)
+    emb_cfg = EmbeddingConfig(
+        backend=EmbeddingBackend.MULTISCALE_PATCH,
+        multiscale_patch=MultiScalePatchConfig(device="cpu", embedding_dim=128),
+        node_extraction_mode=NodeExtractionMode.HYBRID,
+        max_node_patches=384,
+    )
+    extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+    bundle = extractor.extract_object(localized)
+    for node_emb in bundle.node_embeddings.values():
+        assert node_emb.patch_vectors is not None
+        assert node_emb.patch_positions is not None
+        assert node_emb.patch_canonical_bboxes is not None
+        k = node_emb.patch_vectors.shape[0]
+        assert node_emb.patch_positions.shape == (k, 2)
+        assert node_emb.patch_canonical_bboxes.shape == (k, 4)
+        assert float(np.min(node_emb.patch_positions)) >= -1.001
+        assert float(np.max(node_emb.patch_positions)) <= 1.001
+        assert float(np.min(node_emb.patch_canonical_bboxes)) >= -0.01
+        assert float(np.max(node_emb.patch_canonical_bboxes)) <= 256.01
+
+
+def test_multiscale_patch_stress_low_contrast_sensitivity() -> None:
+    encoder = MultiScalePatchEncoder(MultiScalePatchConfig(device="cpu", embedding_dim=192))
+    stress_cfg = RenderConfig.cluttered_stress(image_size=256).model_copy(
+        update={"colorway_id": "safety_crimson", "randomize_colorway": False}
+    )
+    nom_sample = generate_sample(AssemblyType.OCTAGONAL_SIGN, seed=22, render_config=stress_cfg)
+    nom_loc = HierarchicalLocalizer(
+        OracleMaskDetector.from_graph(nom_sample.record.expected_graph),
+        config=LocalizationPipelineConfig(
+            backend=LocalizationBackend.ORACLE,
+            canonicalize=CanonicalizeConfig(canvas_size=256),
+            tiling=TilingConfig(scales=(64,)),
+        ),
+    ).localize_single(nom_sample.image, source_image_id="stress_nom")
+    out_nom = encoder.encode_batch([nom_loc.canonical_crop.canonical_rgb])
+
+    for kind in ("stain", "micro_scratch", "discoloration"):
+        spec = AnomalySpec(
+            anomaly_type=AnomalyType.APPEARANCE_DEFECT,
+            target_slot_id="center_bar",
+            severity=AnomalySeverity.MODERATE,
+            parameters={"defect_kind": kind},
+        )
+        def_sample = generate_sample(
+            AssemblyType.OCTAGONAL_SIGN,
+            seed=22,
+            anomaly_spec=spec,
+            render_config=stress_cfg,
+        )
+        def_loc = HierarchicalLocalizer(
+            OracleMaskDetector.from_graph(def_sample.record.expected_graph),
+            config=LocalizationPipelineConfig(
+                backend=LocalizationBackend.ORACLE,
+                canonicalize=CanonicalizeConfig(canvas_size=256),
+                tiling=TilingConfig(scales=(64,)),
+            ),
+        ).localize_single(def_sample.image, source_image_id=f"stress_{kind}")
+        out_def = encoder.encode_batch([def_loc.canonical_crop.canonical_rgb])
+        peak_diff = float(
+            np.max(np.linalg.norm(out_def.patch_grids - out_nom.patch_grids, axis=-1))
+        )
+        assert peak_diff > 0.04

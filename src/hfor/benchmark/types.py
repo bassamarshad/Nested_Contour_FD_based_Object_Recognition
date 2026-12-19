@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,6 +32,15 @@ class BenchmarkConfig(BaseModel):
     backend: LocalizationBackend = LocalizationBackend.ORACLE
     encoder: EmbeddingBackend = EmbeddingBackend.MULTISCALE_PATCH
     dinov2_model: str = Field(default="vit_small_patch14_dinov2.lvd142m", min_length=1)
+    dinov2_pretrained: bool = False
+    dinov2_local_files_only: bool = True
+    dinov2_checkpoint: Path | None = None
+    dinov2_input_size: int = Field(default=224, ge=56, le=1024)
+    dinov2_feature_layers: tuple[int, ...] | None = None
+    model_dir: Path = Path("/models")
+    fpn_weights: Path | None = None
+    yolo_weights: Path | None = None
+    sam_weights: Path | None = None
     train_seed: int = 42
     eval_seed: int = 1042
     train_per_archetype: int = Field(default=12, ge=3, le=100)
@@ -41,7 +51,7 @@ class BenchmarkConfig(BaseModel):
     canvas_size: int = Field(default=256, ge=64, le=1024)
     tile_scales: tuple[int, ...] = (64, 128)
     jepa_epochs: int = Field(default=100, ge=5, le=500)
-    fpn_epochs: int = Field(default=16, ge=1, le=200)
+    fpn_epochs: int = Field(default=32, ge=1, le=200)
     run_ablation: bool = True
     render_overlays: bool = False
     device: str = Field(default="auto", min_length=1)
@@ -163,3 +173,27 @@ class BenchmarkReport(BaseModel):
     dataset: SplitBenchmarkResult | None = None
     modality_ablation: tuple[ModalityAblationRow, ...] = ()
     pass1_reference: Pass1BaselineReference = Field(default_factory=Pass1BaselineReference)
+
+
+class ComparativeBenchmarkEntry(BaseModel):
+    """Single configuration entry inside a ``ComparativeBenchmarkReport`` matrix."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    label: str = Field(min_length=1)
+    backend: LocalizationBackend
+    encoder: EmbeddingBackend
+    dinov2_model: str = Field(min_length=1)
+    dinov2_pretrained: bool = False
+    report: BenchmarkReport
+
+
+class ComparativeBenchmarkReport(BaseModel):
+    """Multi-configuration matrix comparing backends and encoders side-by-side."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: str = Field(default=SCHEMA_VERSION, min_length=1)
+    package_version: str = Field(min_length=1)
+    device_info: DeviceInfo
+    entries: tuple[ComparativeBenchmarkEntry, ...]

@@ -20,7 +20,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hfor import __version__
 from hfor.anomaly import Pass2AnomalyPipeline, summarize_fused_results
-from hfor.benchmark import BenchmarkConfig, BenchmarkMode, run_benchmark, save_benchmark_report
+from hfor.benchmark import (
+    BenchmarkConfig,
+    BenchmarkMode,
+    run_benchmark,
+    run_comparative_benchmark,
+    save_benchmark_report,
+    save_comparative_report,
+)
 from hfor.datasets import (
     RenderConfig,
     generate_dataset,
@@ -37,6 +44,7 @@ from hfor.embeddings import (
     HierarchicalEmbeddingExtractor,
     MultiScalePatchConfig,
     build_encoder,
+    cache_dinov2_weights,
 )
 from hfor.jepa import (
     JepaConfig,
@@ -113,11 +121,17 @@ pipeline_app = typer.Typer(
     help="Build unified Pass 2 anomaly detection bundles.",
     no_args_is_help=True,
 )
+models_app = typer.Typer(
+    name="models",
+    help="Cache and manage pretrained backbone weights under /models.",
+    no_args_is_help=True,
+)
 app.add_typer(dataset_app, name="dataset")
 app.add_typer(localize_app, name="localize")
 app.add_typer(bank_app, name="bank")
 app.add_typer(jepa_app, name="jepa")
 app.add_typer(pipeline_app, name="pipeline")
+app.add_typer(models_app, name="models")
 
 
 class HealthReport(BaseModel):
@@ -611,6 +625,14 @@ def build_bank_command(
         Path | None,
         typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
     ] = None,
+    pretrained: Annotated[
+        bool,
+        typer.Option("--pretrained/--no-pretrained", help="Use pretrained DINOv2 weights."),
+    ] = False,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
     canvas_size: Annotated[
         int,
         typer.Option("--canvas-size", min=64, max=2048, help="Canonical parent crop size."),
@@ -651,7 +673,8 @@ def build_bank_command(
             dinov2=Dinov2Config(
                 model_name=dinov2_model,
                 checkpoint_path=checkpoint,
-                pretrained=checkpoint is not None,
+                pretrained=pretrained or checkpoint is not None,
+                model_dir=model_dir,
                 device=device,
             ),
             multiscale_patch=MultiScalePatchConfig(device=device),
@@ -915,6 +938,14 @@ def train_jepa_command(
         Path | None,
         typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
     ] = None,
+    pretrained: Annotated[
+        bool,
+        typer.Option("--pretrained/--no-pretrained", help="Use pretrained DINOv2 weights."),
+    ] = False,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
     arch: Annotated[
         str,
         typer.Option("--arch", help="JEPA predictor architecture: transformer or mlp."),
@@ -955,7 +986,8 @@ def train_jepa_command(
             dinov2=Dinov2Config(
                 model_name=dinov2_model,
                 checkpoint_path=checkpoint,
-                pretrained=checkpoint is not None,
+                pretrained=pretrained or checkpoint is not None,
+                model_dir=model_dir,
                 device=device,
             ),
             multiscale_patch=MultiScalePatchConfig(device=device),
@@ -1103,6 +1135,14 @@ def build_pipeline_command(
         Path | None,
         typer.Option("--checkpoint", help="Optional local checkpoint path for DINOv2."),
     ] = None,
+    pretrained: Annotated[
+        bool,
+        typer.Option("--pretrained/--no-pretrained", help="Use pretrained DINOv2 weights."),
+    ] = False,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
     jepa_epochs: Annotated[
         int,
         typer.Option("--jepa-epochs", min=1, max=1000, help="JEPA training epochs."),
@@ -1138,7 +1178,8 @@ def build_pipeline_command(
             dinov2=Dinov2Config(
                 model_name=dinov2_model,
                 checkpoint_path=checkpoint,
-                pretrained=checkpoint is not None,
+                pretrained=pretrained or checkpoint is not None,
+                model_dir=model_dir,
                 device=device,
             ),
             multiscale_patch=MultiScalePatchConfig(device=device),
@@ -1270,12 +1311,68 @@ def benchmark_command(
     ] = BenchmarkMode.ALL.value,
     backend: Annotated[
         str,
-        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+        typer.Option(
+            "--backend",
+            help="Localization backend: oracle, neural_fpn, gdino_sam2, yolo_sam2.",
+        ),
     ] = LocalizationBackend.ORACLE.value,
     encoder: Annotated[
         str,
         typer.Option("--encoder", help="Embedding encoder: multiscale_patch or dinov2."),
     ] = EmbeddingBackend.MULTISCALE_PATCH.value,
+    dinov2_model: Annotated[
+        str,
+        typer.Option("--dinov2-model", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    dinov2_pretrained: Annotated[
+        bool,
+        typer.Option(
+            "--dinov2-pretrained/--no-dinov2-pretrained",
+            help="Load pretrained DINOv2 weights (from --model-dir or --dinov2-checkpoint).",
+        ),
+    ] = False,
+    dinov2_checkpoint: Annotated[
+        Path | None,
+        typer.Option("--dinov2-checkpoint", help="Optional local checkpoint path for DINOv2."),
+    ] = None,
+    dinov2_input_size: Annotated[
+        int,
+        typer.Option("--dinov2-input-size", min=56, max=1024, help="DINOv2 input image size."),
+    ] = 224,
+    dinov2_layers: Annotated[
+        str | None,
+        typer.Option(
+            "--dinov2-layers",
+            help="Optional comma-separated intermediate block indices (e.g. -4,-1).",
+        ),
+    ] = None,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    local_files_only: Annotated[
+        bool,
+        typer.Option(
+            "--local-files-only/--allow-download",
+            help="Restrict pretrained model loading strictly to local files.",
+        ),
+    ] = True,
+    fpn_epochs: Annotated[
+        int,
+        typer.Option("--fpn-epochs", min=1, max=200, help="NeuralFpn training epochs."),
+    ] = 32,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional pre-trained NeuralFpn checkpoint."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
     data_dir: Annotated[
         Path | None,
         typer.Option("--data-dir", help="Dataset directory for dataset/all benchmark modes."),
@@ -1307,13 +1404,29 @@ def benchmark_command(
 ) -> None:
     """Run Pass 2 vs. Pass 1 benchmarks across synthetic, stress, multi-object, and /data."""
     try:
+        parsed_layers: tuple[int, ...] | None = None
+        if dinov2_layers:
+            parsed_layers = tuple(
+                int(tok.strip()) for tok in dinov2_layers.split(",") if tok.strip()
+            )
         cfg = BenchmarkConfig(
             mode=BenchmarkMode(mode),
             backend=LocalizationBackend(backend),
             encoder=EmbeddingBackend(encoder),
+            dinov2_model=dinov2_model,
+            dinov2_pretrained=dinov2_pretrained or dinov2_checkpoint is not None,
+            dinov2_local_files_only=local_files_only,
+            dinov2_checkpoint=dinov2_checkpoint,
+            dinov2_input_size=dinov2_input_size,
+            dinov2_feature_layers=parsed_layers,
+            model_dir=model_dir,
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
             image_size=image_size,
             canvas_size=canvas_size,
             jepa_epochs=jepa_epochs,
+            fpn_epochs=fpn_epochs,
             run_ablation=run_ablation,
             device=device,
         )
@@ -1325,3 +1438,150 @@ def benchmark_command(
         raise typer.Exit(code=1) from exc
 
     typer.echo(report.model_dump_json(indent=2))
+
+
+@models_app.command("cache-dinov2")
+def cache_dinov2_command(
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Target directory to store cached .pt state dict."),
+    ] = Path("/models"),
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite/--no-overwrite", help="Re-download even if cached file exists."),
+    ] = False,
+) -> None:
+    """Download a pretrained DINOv2 checkpoint once for offline /models:ro runs."""
+    try:
+        out_path = cache_dinov2_weights(model_name, output_dir, overwrite=overwrite)
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps({"model_name": model_name, "checkpoint_path": str(out_path)}, indent=2))
+
+
+@app.command("benchmark-compare")
+def benchmark_compare_command(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Directory to write comparative JSON & Markdown."),
+    ] = Path("/tmp/hfor_benchmark_matrix"),
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Benchmark mode for every matrix entry."),
+    ] = BenchmarkMode.ALL.value,
+    include_dinov2: Annotated[
+        bool,
+        typer.Option("--include-dinov2/--no-dinov2", help="Include DINOv2 ViT-S/14 entries."),
+    ] = True,
+    dinov2_pretrained: Annotated[
+        bool,
+        typer.Option(
+            "--dinov2-pretrained/--no-dinov2-pretrained",
+            help="Use pretrained DINOv2 weights from --model-dir.",
+        ),
+    ] = True,
+    dinov2_model: Annotated[
+        str,
+        typer.Option("--dinov2-model", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    dinov2_input_size: Annotated[
+        int,
+        typer.Option("--dinov2-input-size", min=56, max=1024, help="DINOv2 input image size."),
+    ] = 224,
+    dinov2_layers: Annotated[
+        str | None,
+        typer.Option(
+            "--dinov2-layers",
+            help="Optional comma-separated intermediate block indices (e.g. -4,-1).",
+        ),
+    ] = None,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    include_fpn: Annotated[
+        bool,
+        typer.Option("--include-fpn/--no-fpn", help="Include neural_fpn entries."),
+    ] = True,
+    image_size: Annotated[
+        int,
+        typer.Option("--image-size", min=256, max=2048, help="Synthetic image size."),
+    ] = 512,
+    canvas_size: Annotated[
+        int,
+        typer.Option("--canvas-size", min=64, max=1024, help="Canonical parent canvas size."),
+    ] = 256,
+    jepa_epochs: Annotated[
+        int,
+        typer.Option("--jepa-epochs", min=5, max=500, help="JEPA training epochs."),
+    ] = 80,
+    fpn_epochs: Annotated[
+        int,
+        typer.Option("--fpn-epochs", min=1, max=200, help="NeuralFpn training epochs."),
+    ] = 32,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Run the Phase 5 comparative benchmark matrix across localizers and encoders."""
+    try:
+        parsed_layers: tuple[int, ...] | None = None
+        if dinov2_layers:
+            parsed_layers = tuple(
+                int(tok.strip()) for tok in dinov2_layers.split(",") if tok.strip()
+            )
+        resolved_mode = BenchmarkMode(mode)
+        backends: list[LocalizationBackend] = [LocalizationBackend.ORACLE]
+        if include_fpn:
+            backends.append(LocalizationBackend.NEURAL_FPN)
+        encoders: list[EmbeddingBackend] = [EmbeddingBackend.MULTISCALE_PATCH]
+        if include_dinov2:
+            encoders.append(EmbeddingBackend.DINOV2)
+
+        configs: list[tuple[str, BenchmarkConfig]] = []
+        for b_end in backends:
+            for enc in encoders:
+                label = f"{b_end.value}+{enc.value}"
+                configs.append(
+                    (
+                        label,
+                        BenchmarkConfig(
+                            mode=resolved_mode,
+                            backend=b_end,
+                            encoder=enc,
+                            dinov2_model=dinov2_model,
+                            dinov2_pretrained=dinov2_pretrained and enc == EmbeddingBackend.DINOV2,
+                            dinov2_local_files_only=True,
+                            dinov2_input_size=dinov2_input_size,
+                            dinov2_feature_layers=parsed_layers,
+                            model_dir=model_dir,
+                            image_size=image_size,
+                            canvas_size=canvas_size,
+                            jepa_epochs=jepa_epochs,
+                            fpn_epochs=fpn_epochs,
+                            device=device,
+                        ),
+                    )
+                )
+        report = run_comparative_benchmark(configs)
+        json_path, md_path = save_comparative_report(report, output_dir)
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        json.dumps(
+            {
+                "json_path": str(json_path),
+                "markdown_path": str(md_path),
+                "entries": [e.label for e in report.entries],
+            },
+            indent=2,
+        )
+    )

@@ -41,6 +41,7 @@ def estimate_canonical_pose(
     child_masks: dict[str, NDArray[np.uint8]] | None = None,
     refine_with_pca: bool = True,
     isotropic_ratio_threshold: float = 0.92,
+    recover_isotropic_from_children: bool = False,
 ) -> OrientedPose:
     """Estimate a stable canonical ``OrientedPose`` with PCA and child-centroid tie-breaking."""
     _, _, rect_pose, _ = mask_to_contour_and_pose(parent_mask)
@@ -48,9 +49,63 @@ def estimate_canonical_pose(
     minor = min(rect_pose.width, rect_pose.height)
     ratio = minor / max(major, 1e-6)
 
+    parent_area = float(max(int(np.count_nonzero(parent_mask > 0)), 1))
     angle_deg = rect_pose.angle_deg
     if ratio >= isotropic_ratio_threshold:
         angle_deg = fallback_pose.angle_deg if fallback_pose is not None else 0.0
+        if recover_isotropic_from_children and child_masks:
+            centroids: list[tuple[float, float]] = []
+            elongated_candidates: list[tuple[float, float]] = []
+            sub_xs: list[NDArray[np.intp]] = []
+            sub_ys: list[NDArray[np.intp]] = []
+            for mask in child_masks.values():
+                ys_c, xs_c = np.nonzero(mask > 0)
+                c_area = float(len(xs_c))
+                if c_area < 4.0 or c_area >= 0.70 * parent_area:
+                    continue
+                centroids.append((float(np.mean(xs_c)), float(np.mean(ys_c))))
+                sub_xs.append(xs_c)
+                sub_ys.append(ys_c)
+                try:
+                    _, _, c_pose, _ = mask_to_contour_and_pose(mask, min_area=4.0)
+                    c_maj = max(c_pose.width, c_pose.height)
+                    c_min = max(min(c_pose.width, c_pose.height), 1.0)
+                    if c_maj / c_min >= 1.5:
+                        elongated_candidates.append((c_area, c_pose.angle_deg))
+                except ValueError:
+                    pass
+
+            recovered = False
+            if len(centroids) >= 2:
+                c_pts = np.asarray(centroids, dtype=np.float64)
+                c_centered = c_pts - np.mean(c_pts, axis=0, keepdims=True)
+                c_cov = (c_centered.T @ c_centered) / float(len(c_pts))
+                c_eigvals, c_eigvecs = np.linalg.eigh(c_cov)
+                if float(c_eigvals[-1]) > float(c_eigvals[0]) * 1.15:
+                    major_vec = c_eigvecs[:, -1]
+                    angle_deg = normalize_axis_angle_deg(
+                        math.degrees(math.atan2(float(major_vec[1]), float(major_vec[0])))
+                    )
+                    recovered = True
+
+            if not recovered and elongated_candidates:
+                elongated_candidates.sort(key=lambda item: -item[0])
+                angle_deg = normalize_axis_angle_deg(elongated_candidates[0][1])
+                recovered = True
+
+            if not recovered and sub_xs:
+                all_sx = np.concatenate(sub_xs).astype(np.float64)
+                all_sy = np.concatenate(sub_ys).astype(np.float64)
+                if len(all_sx) >= 8:
+                    pts = np.column_stack((all_sx, all_sy))
+                    centered = pts - np.mean(pts, axis=0, keepdims=True)
+                    cov = (centered.T @ centered) / float(len(pts))
+                    eigvals, eigvecs = np.linalg.eigh(cov)
+                    if float(eigvals[-1]) > float(eigvals[0]) * 1.15:
+                        major_vec = eigvecs[:, -1]
+                        angle_deg = normalize_axis_angle_deg(
+                            math.degrees(math.atan2(float(major_vec[1]), float(major_vec[0])))
+                        )
     elif refine_with_pca:
         ys, xs = np.nonzero(parent_mask > 0)
         if len(xs) >= 8:
@@ -78,8 +133,20 @@ def estimate_canonical_pose(
             dx = float(np.mean(all_x)) - rect_pose.center.x
             dy = float(np.mean(all_y)) - rect_pose.center.y
             rx, ry = _rotate_delta(dx, dy, -angle_deg)
-            if math.hypot(rx, ry) > 2.0 and (ry > 1.0 or (abs(ry) <= 1.0 and rx < -1.0)):
-                angle_deg = normalize_angle_deg(angle_deg + 180.0)
+            if math.hypot(rx, ry) > 2.0:
+                if ry > 1.0 or (abs(ry) <= 1.0 and rx < -1.0):
+                    angle_deg = normalize_angle_deg(angle_deg + 180.0)
+            elif recover_isotropic_from_children:
+                # Symmetric child layout: deterministic 180-deg tie-break via 3rd moment along axis
+                rel_x = all_x - rect_pose.center.x
+                rel_y = all_y - rect_pose.center.y
+                theta = math.radians(-angle_deg)
+                proj = rel_x * math.cos(theta) - rel_y * math.sin(theta)
+                std_p = float(np.std(proj))
+                if std_p > 1e-3:
+                    skew = float(np.mean((proj / std_p) ** 3))
+                    if skew < -1e-2:
+                        angle_deg = normalize_angle_deg(angle_deg + 180.0)
 
     return OrientedPose(
         center=rect_pose.center,

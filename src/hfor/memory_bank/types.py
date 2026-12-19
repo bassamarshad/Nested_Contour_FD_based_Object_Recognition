@@ -36,6 +36,15 @@ class MemoryBankConfig(BaseModel):
     calibration_quantile: float = Field(default=0.99, gt=0.0, le=1.0, allow_inf_nan=False)
     threshold_margin: float = Field(default=1.25, gt=0.0, le=10.0, allow_inf_nan=False)
     min_calibration_scale: float = Field(default=1e-4, gt=0.0, le=1.0, allow_inf_nan=False)
+    slot_patch_top_k: int = Field(default=2, ge=1, le=32)
+    slot_patch_margin: float = Field(default=1.15, gt=0.0, le=10.0, allow_inf_nan=False)
+    slot_patch_spatial_weight: float = Field(default=0.45, ge=0.0, le=5.0, allow_inf_nan=False)
+    slot_patch_spatial_radius: float | None = Field(
+        default=0.45, gt=0.0, le=5.0, allow_inf_nan=False
+    )
+    enable_dense_parent_grid: bool = True
+    dense_patch_top_k: int = Field(default=5, ge=1, le=32)
+    use_mad_slot_patch_calibration: bool = True
     node_tile_fusion: Literal["max", "mean", "weighted"] = "max"
     node_tile_weight: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
     seed: int = 42
@@ -135,6 +144,7 @@ class ArchetypeBankManifest(BaseModel):
     slot_metas: dict[str, SlotPrototypeMeta]
     slot_stats: dict[str, CalibrationStats]
     slot_patch_stats: dict[str, CalibrationStats] = Field(default_factory=dict)
+    dense_patch_stats: CalibrationStats | None = None
     depth_levels: tuple[int, ...]
     depth_stats: dict[str, CalibrationStats]
     patch_scales: tuple[int, ...]

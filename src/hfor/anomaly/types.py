@@ -153,11 +153,16 @@ class FusedScorerConfig(BaseModel):
     w_struct: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
     fused_threshold: float = Field(default=1.0, gt=0.0, le=10.0, allow_inf_nan=False)
     mem_trigger: float = Field(default=1.25, gt=0.0, le=10.0, allow_inf_nan=False)
+    slot_mem_trigger: float = Field(default=1.08, gt=0.0, le=10.0, allow_inf_nan=False)
     jepa_trigger: float = Field(default=1.0, gt=0.0, le=10.0, allow_inf_nan=False)
     struct_trigger: float = Field(default=1.0, gt=0.0, le=10.0, allow_inf_nan=False)
     jepa_dominant_ratio: float = Field(default=1.15, ge=1.0, le=5.0, allow_inf_nan=False)
     subtle_upper: float = Field(default=1.35, gt=0.0, le=10.0, allow_inf_nan=False)
     moderate_upper: float = Field(default=2.20, gt=0.0, le=20.0, allow_inf_nan=False)
+    residual_box_threshold: float = Field(default=0.85, gt=0.0, le=10.0, allow_inf_nan=False)
+    residual_box_peak_fraction: float = Field(default=0.55, gt=0.0, le=1.0, allow_inf_nan=False)
+    residual_box_min_area_px: int = Field(default=8, ge=1, le=10000)
+    residual_box_max_boxes: int = Field(default=3, ge=1, le=20)
 
 
 class NodeFusedScore(BaseModel):
@@ -207,6 +212,7 @@ class ObjectFusedAnomalyResult:
     canonical_jepa_map: NDArray[np.float32] | None = None
     canonical_struct_map: NDArray[np.float32] | None = None
     anomalous_tile_bboxes: tuple[BoundingBox, ...] = ()
+    localized_defect_bboxes: tuple[BoundingBox, ...] = ()
     timing_ms: StageTimingMs = field(default_factory=StageTimingMs)
 
 

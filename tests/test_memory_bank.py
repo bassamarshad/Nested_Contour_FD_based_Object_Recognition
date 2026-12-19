@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 from typer.testing import CliRunner
 
 from hfor.cli import app
@@ -621,3 +622,56 @@ def test_cli_bank_build_and_score_commands(tmp_path: Path) -> None:
         ],
     )
     assert err_res.exit_code != 0
+
+
+def test_spatial_slot_patch_bank_roundtrip_and_peak_localization(tmp_path: Path) -> None:
+    emb_cfg, extractor = _make_extractor(dim=192)
+    render_cfg = RenderConfig.nominal_textured(image_size=256).model_copy(
+        update={"colorway_id": "safety_crimson", "randomize_colorway": False}
+    )
+    train_bundles = []
+    for seed in range(6):
+        _, loc = _localize_oracle(
+            AssemblyType.OCTAGONAL_SIGN, seed=300 + seed, render_config=render_cfg
+        )
+        train_bundles.append(extractor.extract_object(loc))
+
+    bank_cfg = MemoryBankConfig(
+        metric=DistanceMetric.L2,
+        k_neighbors=1,
+        slot_patch_top_k=2,
+        slot_patch_spatial_weight=0.45,
+        slot_patch_spatial_radius=0.45,
+        use_mad_slot_patch_calibration=True,
+    )
+    bank = FaissNominalMemoryBank.fit(
+        train_bundles,
+        embedding_config=emb_cfg,
+        config=bank_cfg,
+        canvas_size=256,
+        tile_scales=(64, 128),
+    )
+    bank_dir = tmp_path / "spatial_bank"
+    bank.save(bank_dir)
+    reloaded = FaissNominalMemoryBank.load(bank_dir)
+
+    def_sample, def_loc = _localize_oracle(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=350,
+        anomaly_type=AnomalyType.APPEARANCE_DEFECT,
+        appearance_defect_kind="stain",
+        render_config=render_cfg,
+    )
+    _, score_a = bank.score_object(def_loc, extractor)
+    _, score_b = reloaded.score_object(def_loc, extractor)
+    assert score_a.max_node_score == pytest.approx(score_b.max_node_score, abs=1e-4)
+    assert score_a.canonical_score_map is not None
+    assert score_a.image_score_map is not None
+    # Verify spatial image score map peak falls inside or near the injected stain bbox
+    py, px = np.unravel_index(
+        int(np.argmax(score_a.image_score_map)), score_a.image_score_map.shape
+    )
+    gt_box = def_sample.record.anomaly_regions[0]
+    margin = 18.0
+    assert gt_box.x_min - margin <= float(px) <= gt_box.x_max + margin
+    assert gt_box.y_min - margin <= float(py) <= gt_box.y_max + margin

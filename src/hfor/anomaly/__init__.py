@@ -6,6 +6,7 @@ from hfor.anomaly.pipeline import Pass2AnomalyPipeline
 from hfor.anomaly.scorer import (
     FusedAnomalyScorer,
     collect_predicted_anomaly_bboxes,
+    extract_residual_defect_bboxes,
     summarize_fused_results,
 )
 from hfor.anomaly.structural import NominalStructuralModel
@@ -41,5 +42,6 @@ __all__ = [
     "StructuralConfig",
     "StructuralModelManifest",
     "collect_predicted_anomaly_bboxes",
+    "extract_residual_defect_bboxes",
     "summarize_fused_results",
 ]

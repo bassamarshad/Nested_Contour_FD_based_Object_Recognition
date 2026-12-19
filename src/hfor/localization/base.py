@@ -15,7 +15,11 @@ from hfor.localization.canonicalize import (
     canonicalize_parent,
     estimate_canonical_pose,
 )
-from hfor.localization.hierarchy import build_hierarchy_graph, resolve_parent_child_trees
+from hfor.localization.hierarchy import (
+    build_hierarchy_graph,
+    compute_relative_geometry,
+    resolve_parent_child_trees,
+)
 from hfor.localization.tiling import TilingConfig, extract_multiscale_tiles
 from hfor.localization.types import (
     DetectedRegion,
@@ -105,13 +109,38 @@ class HierarchicalLocalizer:
             child_masks = {
                 nid: mask for nid, mask in node_masks.items() if nid != root_node.node_id
             }
+            is_neural = self.detector.backend != LocalizationBackend.ORACLE
             canonical_pose = estimate_canonical_pose(
                 parent_mask,
                 fallback_pose=root_node.pose,
                 child_masks=child_masks,
                 refine_with_pca=self.config.canonicalize.refine_orientation_with_pca,
                 isotropic_ratio_threshold=self.config.canonicalize.isotropic_ratio_threshold,
+                recover_isotropic_from_children=is_neural,
             )
+            if is_neural:
+                parent_area = float(max(int(np.count_nonzero(parent_mask > 0)), 1))
+                updated_nodes = []
+                for node in graph.nodes:
+                    if node.node_id == root_node.node_id:
+                        updated_nodes.append(node.model_copy(update={"pose": canonical_pose}))
+                    elif node.parent_id == root_node.node_id:
+                        c_area = float(max(int(np.count_nonzero(node_masks[node.node_id] > 0)), 1))
+                        rel_g = compute_relative_geometry(
+                            child_pose=node.pose,
+                            child_area=c_area,
+                            parent_pose=canonical_pose,
+                            parent_area=parent_area,
+                        )
+                        updated_nodes.append(node.model_copy(update={"relative_geometry": rel_g}))
+                    else:
+                        updated_nodes.append(node)
+                graph = graph.model_copy(
+                    update={
+                        "canonical_frame": canonical_pose,
+                        "nodes": tuple(updated_nodes),
+                    }
+                )
             canonical_crop = canonicalize_parent(
                 image_rgb,
                 parent_mask,

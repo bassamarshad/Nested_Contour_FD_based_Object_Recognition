@@ -26,6 +26,7 @@ _NOMINAL_PARENT_RGB: Final[tuple[int, int, int]] = (46, 204, 113)
 _ANOMALOUS_PARENT_RGB: Final[tuple[int, int, int]] = (235, 59, 90)
 _NOMINAL_CHILD_RGB: Final[tuple[int, int, int]] = (64, 196, 255)
 _ANOMALOUS_CHILD_RGB: Final[tuple[int, int, int]] = (255, 72, 66)
+_DEFECT_BOX_RGB: Final[tuple[int, int, int]] = (255, 0, 255)
 _MISSING_SLOT_RGB: Final[tuple[int, int, int]] = (255, 195, 18)
 
 
@@ -229,6 +230,28 @@ def _annotate_object_geometry(
                     f"missing:{miss.slot_id}",
                     (round(miss.expected_image_bbox.x_min), round(miss.expected_image_bbox.y_min)),
                     bg_color=(165, 110, 12),
+                )
+
+        for d_box in result.localized_defect_bboxes:
+            dx0 = max(0, min(w - 1, round(d_box.x_min)))
+            dy0 = max(0, min(h - 1, round(d_box.y_min)))
+            dx1 = max(dx0 + 1, min(w - 1, round(d_box.x_max)))
+            dy1 = max(dy0 + 1, min(h - 1, round(d_box.y_max)))
+            cv2.rectangle(
+                canvas,
+                (dx0, dy0),
+                (dx1, dy1),
+                _DEFECT_BOX_RGB,
+                max(1, config.line_thickness),
+                lineType=cv2.LINE_AA,
+            )
+            if config.draw_anomaly_labels:
+                _draw_text_badge(
+                    canvas,
+                    "defect",
+                    (dx0, max(16, dy0 - 4)),
+                    bg_color=(148, 24, 148),
+                    font_scale=0.36,
                 )
 
 

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from hfor.benchmark.runner import (
     format_benchmark_markdown,
+    format_comparative_markdown,
     run_benchmark,
+    run_comparative_benchmark,
     save_benchmark_report,
+    save_comparative_report,
 )
 from hfor.benchmark.types import (
     BenchmarkConfig,
     BenchmarkMode,
     BenchmarkReport,
+    ComparativeBenchmarkEntry,
+    ComparativeBenchmarkReport,
     LatencyTelemetry,
     ModalityAblationRow,
     MultiObjectBenchmarkResult,
@@ -23,6 +28,8 @@ __all__ = [
     "BenchmarkConfig",
     "BenchmarkMode",
     "BenchmarkReport",
+    "ComparativeBenchmarkEntry",
+    "ComparativeBenchmarkReport",
     "LatencyTelemetry",
     "ModalityAblationRow",
     "MultiObjectBenchmarkResult",
@@ -30,6 +37,9 @@ __all__ = [
     "PerAnomalyMetrics",
     "SplitBenchmarkResult",
     "format_benchmark_markdown",
+    "format_comparative_markdown",
     "run_benchmark",
+    "run_comparative_benchmark",
     "save_benchmark_report",
+    "save_comparative_report",
 ]

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 
@@ -71,6 +72,52 @@ def _compute_calibration_stats(
     threshold = (
         max(q_val, median + 3.0 * robust_scale, config.min_calibration_scale)
         * config.threshold_margin
+    )
+    return CalibrationStats(
+        sample_count=sample_count,
+        vector_count=vector_count,
+        median=median,
+        mad=mad,
+        mean=mean,
+        std=std,
+        p95=p95,
+        p99=p99,
+        threshold=threshold,
+    )
+
+
+def _compute_mad_calibration_stats(
+    distances: NDArray[np.float32],
+    *,
+    sample_count: int,
+    vector_count: int,
+    config: MemoryBankConfig,
+    margin: float | None = None,
+) -> CalibrationStats:
+    """MAD-robust calibration preventing small-sample outliers from inflating thresholds."""
+    valid = distances[distances >= 0.0]
+    if valid.size == 0:
+        return _compute_calibration_stats(
+            distances,
+            sample_count=sample_count,
+            vector_count=vector_count,
+            config=config,
+        )
+
+    eff_margin = config.threshold_margin if margin is None else margin
+    median = float(np.median(valid))
+    mad = float(np.median(np.abs(valid - median)))
+    mean = float(np.mean(valid))
+    std = float(np.std(valid))
+    p95 = float(np.quantile(valid, 0.95))
+    p99 = float(np.quantile(valid, 0.99))
+    q_val = float(np.quantile(valid, config.calibration_quantile))
+    mad_scale = max(1.4826 * mad, config.min_calibration_scale)
+    # Apply a single margin rather than stacking median+3*sigma and threshold_margin.
+    threshold = max(
+        q_val * eff_margin,
+        median + 1.5 * mad_scale,
+        config.min_calibration_scale,
     )
     return CalibrationStats(
         sample_count=sample_count,
@@ -394,16 +441,25 @@ class FaissNominalMemoryBank:
             )
 
             patch_vecs_list: list[NDArray[np.float32]] = []
+            patch_pos_list: list[NDArray[np.float32]] = []
             patch_keys: list[str] = []
             patch_sids: list[str] = []
             per_entry_ranges: list[tuple[int, int, str]] = []
             cursor = 0
+            all_have_pos = True
             for idx_e, (node_emb, sample_id) in enumerate(entries):
                 if node_emb.patch_vectors is None or node_emb.patch_vectors.shape[0] == 0:
                     continue
                 p_arr = np.asarray(node_emb.patch_vectors, dtype=np.float32)
                 n_p = p_arr.shape[0]
                 patch_vecs_list.append(p_arr)
+                if node_emb.patch_positions is not None and node_emb.patch_positions.shape == (
+                    n_p,
+                    2,
+                ):
+                    patch_pos_list.append(np.asarray(node_emb.patch_positions, dtype=np.float32))
+                else:
+                    all_have_pos = False
                 base_k = node_emb.embedding_ref.index_key or f"{sid}_{idx_e}"
                 patch_keys.extend(f"{base_k}:p{pi}" for pi in range(n_p))
                 patch_sids.extend([sample_id] * n_p)
@@ -412,31 +468,58 @@ class FaissNominalMemoryBank:
 
             if patch_vecs_list:
                 all_p_vecs = np.concatenate(patch_vecs_list, axis=0).astype(np.float32)
+                all_p_pos: NDArray[np.float32] | None = None
+                sp_weight = 0.0
+                sp_radius: float | None = None
+                if all_have_pos and len(patch_pos_list) == len(patch_vecs_list):
+                    all_p_pos = np.concatenate(patch_pos_list, axis=0).astype(np.float32)
+                    sp_weight = config.slot_patch_spatial_weight
+                    sp_radius = config.slot_patch_spatial_radius
                 sp_index = _build_subsampled_index(
                     dim=dim,
                     vectors=all_p_vecs,
-                    positions=None,
+                    positions=all_p_pos,
                     keys=patch_keys,
                     sample_ids=patch_sids,
                     config=config,
-                    spatial_pos_weight=0.0,
+                    spatial_pos_weight=sp_weight,
                 )
                 loo_dists_raw, _ = sp_index.search(
                     all_p_vecs,
                     k=config.k_neighbors,
+                    query_positions=all_p_pos,
                     exclude_sample_ids=patch_sids,
+                    spatial_radius=sp_radius,
+                )
+                top_k_eff = (
+                    config.dense_patch_top_k if rep_node.depth == 0 else config.slot_patch_top_k
                 )
                 node_top_dists = np.array(
-                    [_top_k_mean(loo_dists_raw[s:e]) for s, e, _ in per_entry_ranges],
+                    [
+                        _top_k_mean(loo_dists_raw[s:e], top_k=top_k_eff)
+                        for s, e, _ in per_entry_ranges
+                    ],
                     dtype=np.float32,
                 )
                 slot_patch_indices[sid] = sp_index
-                slot_patch_stats[sid] = _compute_calibration_stats(
-                    node_top_dists,
-                    sample_count=sample_count,
-                    vector_count=len(sp_index),
-                    config=config,
-                )
+                if config.use_mad_slot_patch_calibration:
+                    eff_margin = (
+                        config.threshold_margin if rep_node.depth == 0 else config.slot_patch_margin
+                    )
+                    slot_patch_stats[sid] = _compute_mad_calibration_stats(
+                        node_top_dists,
+                        sample_count=sample_count,
+                        vector_count=len(sp_index),
+                        config=config,
+                        margin=eff_margin,
+                    )
+                else:
+                    slot_patch_stats[sid] = _compute_calibration_stats(
+                        node_top_dists,
+                        sample_count=sample_count,
+                        vector_count=len(sp_index),
+                        config=config,
+                    )
 
         # 3. Depth-level fallback indices
         depth_indices: dict[int, FaissVectorIndex] = {}
@@ -622,6 +705,7 @@ class FaissNominalMemoryBank:
         )
 
         node_scores: dict[str, NodeMemoryScore] = {}
+        subpatch_boxes: list[tuple[tuple[float, float, float, float], float]] = []
         for node in all_nodes:
             matched_sid = slot_assignments.get(node.node_id)
             if matched_sid is not None and matched_sid in arch.slot_indices:
@@ -642,25 +726,56 @@ class FaissNominalMemoryBank:
             raw_d = max(0.0, float(dists[0]))
             slot_norm, z_s = _normalized_and_z(raw_d, n_stats, min_scale=cfg.min_calibration_scale)
 
-            if (
+            use_subpatch = (
                 matched_sid is not None
                 and matched_sid in arch.slot_patch_indices
                 and node.patch_vectors is not None
                 and node.patch_vectors.shape[0] > 0
-            ):
+                and (node.depth > 0 or cfg.enable_dense_parent_grid)
+            )
+            if use_subpatch and matched_sid is not None and node.patch_vectors is not None:
                 sp_index = arch.slot_patch_indices[matched_sid]
                 sp_stats = arch.slot_patch_stats[matched_sid]
+                q_sp_pos: NDArray[np.float32] | None = None
+                q_sp_radius: float | None = None
+                if (
+                    sp_index.positions is not None
+                    and node.patch_positions is not None
+                    and node.patch_positions.shape == (node.patch_vectors.shape[0], 2)
+                ):
+                    q_sp_pos = np.asarray(node.patch_positions, dtype=np.float32)
+                    q_sp_radius = cfg.slot_patch_spatial_radius
                 sp_dists, _ = sp_index.search(
                     np.asarray(node.patch_vectors, dtype=np.float32),
                     k=cfg.k_neighbors,
+                    query_positions=q_sp_pos,
+                    spatial_radius=q_sp_radius,
                 )
-                sp_raw = _top_k_mean(sp_dists)
+                top_k_eff = cfg.dense_patch_top_k if node.depth == 0 else cfg.slot_patch_top_k
+                sp_raw = _top_k_mean(sp_dists, top_k=top_k_eff)
                 if sp_raw >= 0.0:
                     sp_norm, sp_z = _normalized_and_z(
                         sp_raw, sp_stats, min_scale=cfg.min_calibration_scale
                     )
                     slot_norm = max(slot_norm, sp_norm)
                     z_s = max(z_s, sp_z)
+                if (
+                    canonical_crop is not None
+                    and node.patch_canonical_bboxes is not None
+                    and node.patch_canonical_bboxes.shape == (sp_dists.shape[0], 4)
+                ):
+                    denom = max(sp_stats.threshold, cfg.min_calibration_scale)
+                    for j in range(sp_dists.shape[0]):
+                        d_val = float(sp_dists[j])
+                        if d_val < 0.0:
+                            continue
+                        b = node.patch_canonical_bboxes[j]
+                        subpatch_boxes.append(
+                            (
+                                (float(b[0]), float(b[1]), float(b[2]), float(b[3])),
+                                max(0.0, d_val / denom),
+                            )
+                        )
 
             overlapping_norms = node_tile_norms.get(node.node_id, [])
             tile_norm = float(max(overlapping_norms)) if overlapping_norms else None
@@ -694,6 +809,7 @@ class FaissNominalMemoryBank:
                 canonical_crop=canonical_crop,
                 tile_scores=tile_scores_list,
                 fallback_score=parent_score.memory_bank_score,
+                subpatch_boxes=subpatch_boxes,
             )
             if image_size is not None:
                 image_score_map = project_canonical_heatmap_to_image(
@@ -723,32 +839,54 @@ class FaissNominalMemoryBank:
         canonical_crop: CanonicalParentCrop,
         tile_scores: Sequence[TileMemoryScore],
         fallback_score: float,
+        subpatch_boxes: Sequence[tuple[tuple[float, float, float, float], float]] = (),
     ) -> NDArray[np.float32]:
         c_size = canonical_crop.transform.canvas_size
         parent_mask = canonical_crop.canonical_parent_mask > 0
-        if not tile_scores:
+        if not tile_scores and not subpatch_boxes:
             out = np.zeros((c_size, c_size), dtype=np.float32)
             out[parent_mask] = float(fallback_score)
             return out
 
-        score_accum = np.zeros((c_size, c_size), dtype=np.float32)
-        weight_accum = np.zeros((c_size, c_size), dtype=np.float32)
-        for ts in tile_scores:
-            bbox = ts.canonical_bbox
-            x0 = max(0, round(bbox.x_min))
-            y0 = max(0, round(bbox.y_min))
-            x1 = min(c_size, round(bbox.x_max))
-            y1 = min(c_size, round(bbox.y_max))
-            if x1 <= x0 or y1 <= y0:
-                continue
-            # Weight finer-scale tiles higher so micro-defects stay sharply localized.
-            weight = 64.0 / max(float(bbox.width), 1.0)
-            score_accum[y0:y1, x0:x1] += float(ts.normalized_score) * weight
-            weight_accum[y0:y1, x0:x1] += weight
+        tile_map = np.zeros((c_size, c_size), dtype=np.float32)
+        if tile_scores:
+            score_accum = np.zeros((c_size, c_size), dtype=np.float32)
+            weight_accum = np.zeros((c_size, c_size), dtype=np.float32)
+            for ts in tile_scores:
+                bbox = ts.canonical_bbox
+                x0 = max(0, round(bbox.x_min))
+                y0 = max(0, round(bbox.y_min))
+                x1 = min(c_size, round(bbox.x_max))
+                y1 = min(c_size, round(bbox.y_max))
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                # Weight finer-scale tiles higher so micro-defects stay sharply localized.
+                weight = 64.0 / max(float(bbox.width), 1.0)
+                score_accum[y0:y1, x0:x1] += float(ts.normalized_score) * weight
+                weight_accum[y0:y1, x0:x1] += weight
+            covered = weight_accum > 1e-6
+            tile_map[covered] = score_accum[covered] / weight_accum[covered]
 
-        score_map = np.zeros((c_size, c_size), dtype=np.float32)
-        covered = weight_accum > 1e-6
-        score_map[covered] = score_accum[covered] / weight_accum[covered]
+        if subpatch_boxes:
+            subpatch_map = np.zeros((c_size, c_size), dtype=np.float32)
+            for (bx0, by0, bx1, by1), sc in subpatch_boxes:
+                ix0 = max(0, round(bx0))
+                iy0 = max(0, round(by0))
+                ix1 = min(c_size, max(ix0 + 1, round(bx1)))
+                iy1 = min(c_size, max(iy0 + 1, round(by1)))
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                subpatch_map[iy0:iy1, ix0:ix1] = np.maximum(
+                    subpatch_map[iy0:iy1, ix0:ix1],
+                    float(sc),
+                )
+            subpatch_map = np.asarray(
+                cv2.GaussianBlur(subpatch_map, (3, 3), sigmaX=1.0),
+                dtype=np.float32,
+            )
+            score_map = np.maximum(tile_map, subpatch_map)
+        else:
+            score_map = tile_map
         score_map[~parent_mask] = 0.0
         return score_map
 

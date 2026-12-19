@@ -596,3 +596,95 @@ def test_localize_cli_train_and_run_commands(tmp_path: Path) -> None:
         ["localize", "run", "--image", str(img_path), "--backend", "oracle"],
     )
     assert bad_res.exit_code == 1
+
+
+def test_isotropic_child_pca_recovery_and_frame_sync() -> None:
+    cfg = RenderConfig.clean(image_size=256).model_copy(
+        update={"max_rotation_deg": 0.0, "max_shift_px": 0.0}
+    )
+    sample_a = generate_sample(AssemblyType.OCTAGONAL_SIGN, seed=8, render_config=cfg)
+    masks_a = render_node_masks(sample_a.record.expected_graph)
+    p_mask_a = masks_a[sample_a.record.expected_graph.root_node_id]
+    c_masks_a = {
+        nid: m for nid, m in masks_a.items() if nid != sample_a.record.expected_graph.root_node_id
+    }
+
+    warp = cv2.getRotationMatrix2D((128.0, 128.0), 37.0, 1.0)
+    p_mask_b = np.asarray(
+        cv2.warpAffine(p_mask_a, warp, (256, 256), flags=cv2.INTER_NEAREST), dtype=np.uint8
+    )
+    c_masks_b = {
+        nid: np.asarray(
+            cv2.warpAffine(m, warp, (256, 256), flags=cv2.INTER_NEAREST), dtype=np.uint8
+        )
+        for nid, m in c_masks_a.items()
+    }
+    pose_a = estimate_canonical_pose(
+        p_mask_a, child_masks=c_masks_a, recover_isotropic_from_children=True
+    )
+    pose_b = estimate_canonical_pose(
+        p_mask_b, child_masks=c_masks_b, recover_isotropic_from_children=True
+    )
+    img_b = np.asarray(
+        cv2.warpAffine(sample_a.image, warp, (256, 256), flags=cv2.INTER_LINEAR), dtype=np.uint8
+    )
+    crop_a = canonicalize_parent(
+        sample_a.image,
+        p_mask_a,
+        c_masks_a,
+        pose_a,
+        parent_node_id="p",
+        object_class="octagonal_sign",
+        config=CanonicalizeConfig(canvas_size=128),
+    )
+    crop_b = canonicalize_parent(
+        img_b,
+        p_mask_b,
+        c_masks_b,
+        pose_b,
+        parent_node_id="p",
+        object_class="octagonal_sign",
+        config=CanonicalizeConfig(canvas_size=128),
+    )
+    assert compute_mask_iou(crop_a.canonical_parent_mask, crop_b.canonical_parent_mask) > 0.85
+
+    # Verify NeuralFpnDetector two-pass refinement runs on multi-object scenes
+    scene = generate_multi_object_scene(
+        [(AssemblyType.OCTAGONAL_SIGN, None), (AssemblyType.RECTANGULAR_PLATE, None)],
+        seed=44,
+        scene_size=512,
+        render_config=RenderConfig.nominal_textured(image_size=512),
+    )
+    train_samples = [
+        generate_sample(
+            atype,
+            seed=100 + idx,
+            render_config=RenderConfig.nominal_textured(image_size=256),
+        )
+        for idx, atype in enumerate(
+            (
+                AssemblyType.OCTAGONAL_SIGN,
+                AssemblyType.RECTANGULAR_PLATE,
+                AssemblyType.OCTAGONAL_SIGN,
+                AssemblyType.RECTANGULAR_PLATE,
+            )
+        )
+    ]
+    fpn_model, _ = train_neural_localizer(
+        train_samples,
+        config=NeuralFpnTrainConfig(
+            epochs=10, input_size=128, base_channels=16, device="cpu", seed=11
+        ),
+    )
+    detector = NeuralFpnDetector(
+        model=fpn_model,
+        config=NeuralFpnConfig(
+            input_size=128,
+            base_channels=16,
+            refine_parent_crops=True,
+            min_parent_crop_area_ratio=0.45,
+            device="cpu",
+        ),
+    )
+    regions = detector.detect_regions(scene.image)
+    assert isinstance(regions, list)

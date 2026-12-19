@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from hfor.anomaly import (
     NominalStructuralModel,
     Pass2AnomalyPipeline,
+    collect_predicted_anomaly_bboxes,
+    extract_residual_defect_bboxes,
 )
 from hfor.datasets import (
     AssemblyType,
@@ -36,6 +39,7 @@ from hfor.localization import (
 )
 from hfor.schema.dataset import AnomalySpec
 from hfor.schema.graph import AnomalySeverity, AnomalyType, BoundingBox, HierarchyGraph
+from hfor.viz import render_object_overlay
 
 
 def _bbox_iou(box_a: BoundingBox, box_b: BoundingBox) -> float:
@@ -374,3 +378,71 @@ def test_pass2_pipeline_with_neural_fpn_detector() -> None:
     assert len(results) >= 1
     assert all(n.slot_id is None for n in results[0].graph.nodes)
     assert any(r.is_anomalous for r in results)
+
+
+def test_extract_residual_defect_bboxes_and_overlay_tightness() -> None:
+    sample, loc = _localize_oracle(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=404,
+        colorway_id="safety_crimson",
+        canvas_size=256,
+        tile_scales=(64,),
+    )
+    gt_box = sample.record.expected_graph.get_node("center_bar").bbox
+    c_box = loc.canonical_crop.transform.to_canonical_bbox(gt_box)
+    cx = round(c_box.center.x)
+    cy = round(c_box.center.y)
+
+    score_map = np.zeros((256, 256), dtype=np.float32)
+    score_map[max(0, cy - 5) : min(256, cy + 5), max(0, cx - 6) : min(256, cx + 6)] = 2.4
+    boxes = extract_residual_defect_bboxes(
+        score_map,
+        loc.canonical_crop.transform,
+        region_mask=loc.canonical_crop.canonical_child_masks["center_bar"],
+        score_threshold=0.85,
+        peak_fraction=0.55,
+        min_area_px=8,
+        max_boxes=3,
+    )
+    assert len(boxes) == 1
+    pred = boxes[0]
+    assert pred.area < gt_box.area
+    assert gt_box.x_min <= pred.center.x <= gt_box.x_max
+    assert gt_box.y_min <= pred.center.y <= gt_box.y_max
+
+    # Full pipeline appearance defect produces tight localized_defect_bboxes & valid overlay
+    train_locs = [
+        _localize_oracle(
+            AssemblyType.OCTAGONAL_SIGN,
+            seed=410 + i,
+            colorway_id="safety_crimson",
+            canvas_size=256,
+            tile_scales=(64, 128),
+        )[1]
+        for i in range(6)
+    ]
+    pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
+        train_locs,
+        jepa_train_config=JepaTrainConfig(epochs=20, seed=42, device="cpu"),
+    )
+    app_spec = make_default_anomaly_spec(
+        AssemblyType.OCTAGONAL_SIGN,
+        AnomalyType.APPEARANCE_DEFECT,
+        parameters={"defect_kind": "stain"},
+    )
+    app_sample, app_loc = _localize_oracle(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=455,
+        colorway_id="safety_crimson",
+        anomaly_spec=app_spec,
+        canvas_size=256,
+        tile_scales=(64, 128),
+    )
+    fused_res = pipeline.inspect_localized(app_loc)
+    assert fused_res.is_anomalous
+    assert len(fused_res.localized_defect_bboxes) >= 1
+    collected = collect_predicted_anomaly_bboxes(fused_res)
+    assert any(b == fused_res.localized_defect_bboxes[0] for b in collected)
+    overlay = render_object_overlay(app_sample.image, fused_res, parent_mask=app_loc.parent_mask)
+    assert overlay.shape == app_sample.image.shape
+    assert overlay.dtype == np.uint8

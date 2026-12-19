@@ -193,43 +193,101 @@ class FaissVectorIndex:
         cand_indices = np.asarray(search_res[1], dtype=np.int64)
 
         out_dists = np.full(n_queries, -1.0, dtype=np.float32)
-        out_keys: list[tuple[str, ...]] = []
-        sample_id_arr = np.asarray(self._sample_ids, dtype=object) if exclude_sample_ids else None
+        out_keys: list[tuple[str, ...]] = [() for _ in range(n_queries)]
 
-        for row_idx in range(n_queries):
-            ex_sid = exclude_sample_ids[row_idx] if exclude_sample_ids is not None else None
-            row_cands = [int(c) for c in cand_indices[row_idx] if c >= 0]
+        ref_codes: NDArray[np.int32] | None = None
+        query_codes: NDArray[np.int32] | None = None
+        if exclude_sample_ids is not None:
+            sid_to_code: dict[str, int] = {}
+            ref_list: list[int] = []
+            for sid in self._sample_ids:
+                code = sid_to_code.get(sid)
+                if code is None:
+                    code = len(sid_to_code)
+                    sid_to_code[sid] = code
+                ref_list.append(code)
+            q_list: list[int] = []
+            for sid in exclude_sample_ids:
+                code = sid_to_code.get(sid)
+                if code is None:
+                    code = -1
+                q_list.append(code)
+            ref_codes = np.asarray(ref_list, dtype=np.int32)
+            query_codes = np.asarray(q_list, dtype=np.int32)
 
-            if ex_sid is not None:
-                row_cands = [c for c in row_cands if self._sample_ids[c] != ex_sid]
-                if not row_cands and sample_id_arr is not None:
-                    # Fallback scan over non-excluded indices if top-k_cand all belonged to ex_sid.
-                    eligible = np.flatnonzero(sample_id_arr != ex_sid)
-                    if eligible.size == 0:
-                        out_keys.append(())
-                        continue
-                    row_cands = [int(c) for c in eligible]
+        use_spatial = (
+            self._positions is not None and q_pos is not None and spatial_radius is not None
+        )
+        chunk_size = 256
+        for start in range(0, n_queries, chunk_size):
+            end = min(n_queries, start + chunk_size)
+            chunk_cands = cand_indices[start:end]
+            safe_idx = np.maximum(chunk_cands, 0)
+            valid = chunk_cands >= 0
 
-            if not row_cands:
-                out_keys.append(())
-                continue
+            if ref_codes is not None and query_codes is not None:
+                valid &= ref_codes[safe_idx] != query_codes[start:end, None]
 
-            if self._positions is not None and q_pos is not None and spatial_radius is not None:
-                cand_pos = self._positions[row_cands]
-                pos_dists = np.linalg.norm(cand_pos - q_pos[row_idx : row_idx + 1], axis=1)
-                within = [
-                    c for c, pd in zip(row_cands, pos_dists, strict=True) if pd <= spatial_radius
-                ]
-                if within:
-                    row_cands = within
+            # Track rows with zero eligible candidates from k_cand before spatial filtering.
+            has_eligible = np.any(valid, axis=1)
+            if use_spatial and self._positions is not None and q_pos is not None:
+                assert spatial_radius is not None
+                cand_pos = self._positions[safe_idx]
+                pos_diff = cand_pos - q_pos[start:end, None, :]
+                pos_dists = np.linalg.norm(pos_diff, axis=2)
+                within = valid & (pos_dists <= spatial_radius)
+                any_within = np.any(within, axis=1, keepdims=True)
+                valid = np.where(any_within, within, valid)
 
-            cand_vecs = self._vectors[row_cands]
-            app_dists = _compute_appearance_distances(q_vecs[row_idx], cand_vecs, self.metric)
-            order = np.argsort(app_dists)[:k_eff]
-            chosen_dists = app_dists[order]
-            chosen_keys = tuple(self._keys[row_cands[int(i)]] for i in order)
-            out_dists[row_idx] = float(np.mean(chosen_dists))
-            out_keys.append(chosen_keys)
+            q_chunk = q_vecs[start:end]
+            cand_vecs = self._vectors[safe_idx]
+            if self.metric == DistanceMetric.COSINE:
+                dots = np.einsum("bkd,bd->bk", cand_vecs, q_chunk)
+                app_dists = np.clip(1.0 - dots, 0.0, 2.0).astype(np.float32)
+            else:
+                diff = cand_vecs - q_chunk[:, None, :]
+                app_dists = np.sqrt(np.maximum(np.sum(diff * diff, axis=2), 0.0)).astype(np.float32)
+
+            masked_dists = np.where(valid, app_dists, np.inf)
+            order_all = np.argsort(masked_dists, axis=1)[:, :k_eff]
+            batch_rows = end - start
+            for local_i in range(batch_rows):
+                row_idx = start + local_i
+                if not bool(has_eligible[local_i]):
+                    if ref_codes is not None and query_codes is not None:
+                        q_code = int(query_codes[row_idx])
+                        eligible = np.flatnonzero(ref_codes != q_code)
+                        if eligible.size == 0:
+                            continue
+                        if use_spatial and self._positions is not None and q_pos is not None:
+                            assert spatial_radius is not None
+                            p_dists = np.linalg.norm(
+                                self._positions[eligible] - q_pos[row_idx : row_idx + 1],
+                                axis=1,
+                            )
+                            within_fb = eligible[p_dists <= spatial_radius]
+                            if within_fb.size > 0:
+                                eligible = within_fb
+                        fb_dists = _compute_appearance_distances(
+                            q_vecs[row_idx],
+                            self._vectors[eligible],
+                            self.metric,
+                        )
+                        fb_order = np.argsort(fb_dists)[:k_eff]
+                        out_dists[row_idx] = float(np.mean(fb_dists[fb_order]))
+                        out_keys[row_idx] = tuple(self._keys[int(eligible[i])] for i in fb_order)
+                    continue
+
+                top_cols = order_all[local_i]
+                top_vals = masked_dists[local_i, top_cols]
+                finite_mask = np.isfinite(top_vals)
+                if not np.any(finite_mask):
+                    continue
+                chosen_cols = top_cols[finite_mask]
+                out_dists[row_idx] = float(np.mean(top_vals[finite_mask]))
+                out_keys[row_idx] = tuple(
+                    self._keys[int(chunk_cands[local_i, int(c)])] for c in chosen_cols
+                )
 
         return out_dists, out_keys
 

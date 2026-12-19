@@ -46,11 +46,15 @@ class Dinov2Config(BaseModel):
     batch_size: int = Field(default=16, ge=1, le=256)
     normalize_embeddings: bool = True
     init_seed: int = 42
+    feature_layers: tuple[int, ...] | None = None
 
     @model_validator(mode="after")
     def _validate_patch_divisibility(self) -> Dinov2Config:
         if self.input_size % 14 != 0:
             msg = f"Dinov2Config.input_size must be divisible by 14, got {self.input_size}."
+            raise ValueError(msg)
+        if self.feature_layers is not None and len(self.feature_layers) == 0:
+            msg = "Dinov2Config.feature_layers must contain at least one layer index when set."
             raise ValueError(msg)
         return self
 
@@ -91,6 +95,7 @@ class EmbeddingConfig(BaseModel):
     crop_padding_ratio: float = Field(default=0.15, ge=0.0, lt=1.0, allow_inf_nan=False)
     min_crop_size: int = Field(default=24, ge=8, le=512)
     hybrid_crop_weight: float = Field(default=0.60, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_node_patches: int = Field(default=384, ge=16, le=2048)
     inline_vectors: bool = False
 
 
@@ -117,6 +122,8 @@ class NodeEmbedding:
     vector: NDArray[np.float32]
     embedding_ref: EmbeddingRef
     patch_vectors: NDArray[np.float32] | None = None
+    patch_positions: NDArray[np.float32] | None = None
+    patch_canonical_bboxes: NDArray[np.float32] | None = None
 
 
 @dataclass(frozen=True)

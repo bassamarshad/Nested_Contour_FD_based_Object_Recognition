@@ -60,6 +60,9 @@ class NeuralFpnConfig(BaseModel):
     device: str = "auto"
     use_amp_on_cuda: bool = True
     weights_path: Path | None = None
+    refine_parent_crops: bool = True
+    min_parent_crop_area_ratio: float = Field(default=0.22, gt=0.01, le=1.0, allow_inf_nan=False)
+    crop_padding_ratio: float = Field(default=0.25, ge=0.05, le=1.0, allow_inf_nan=False)
 
 
 class NeuralFpnTrainConfig(BaseModel):
@@ -76,6 +79,8 @@ class NeuralFpnTrainConfig(BaseModel):
     seed: int = 42
     device: str = "auto"
     use_amp_on_cuda: bool = True
+    use_cosine_lr: bool = True
+    augment_scale_jitter: bool = True
 
 
 class NeuralFpnTrainMetrics(BaseModel):
@@ -295,6 +300,15 @@ def train_neural_localizer(
         lr=cfg.learning_rate,
         weight_decay=cfg.weight_decay,
     )
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(cfg.epochs, 1),
+            eta_min=cfg.learning_rate * 0.05,
+        )
+        if cfg.use_cosine_lr and cfg.epochs >= 20
+        else None
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     start_time = time.perf_counter()
@@ -314,6 +328,22 @@ def train_neural_localizer(
             yb_mask = y_mask_all[batch_idx].to(target_device)
             yb_cls = y_cls_all[batch_idx].to(target_device)
 
+            if cfg.augment_scale_jitter and cfg.epochs >= 20 and float(rng.random()) < 0.35:
+                scale_f = float(rng.uniform(0.55, 0.92))
+                h_in, w_in = xb.shape[-2:]
+                nh = max(16, round(h_in * scale_f))
+                nw = max(16, round(w_in * scale_f))
+                xb_small = func.interpolate(xb, size=(nh, nw), mode="bilinear", align_corners=False)
+                ym_small = func.interpolate(yb_mask, size=(nh, nw), mode="nearest")
+                pad_y = h_in - nh
+                pad_x = w_in - nw
+                top = int(rng.integers(0, pad_y + 1)) if pad_y > 0 else 0
+                left = int(rng.integers(0, pad_x + 1)) if pad_x > 0 else 0
+                xb = func.pad(xb_small, (left, pad_x - left, top, pad_y - top), mode="replicate")
+                yb_mask = func.pad(
+                    ym_small, (left, pad_x - left, top, pad_y - top), mode="constant", value=0.0
+                )
+
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 seg_logits, cls_logits = model(xb)
@@ -325,6 +355,9 @@ def train_neural_localizer(
 
             epoch_loss += float(loss.item())
             steps += 1
+
+        if scheduler is not None:
+            scheduler.step()
 
         mean_epoch_loss = epoch_loss / float(max(steps, 1))
         if epoch == 0:
@@ -378,6 +411,9 @@ def save_checkpoint(
             "min_parent_area": config.min_parent_area,
             "min_child_area": config.min_child_area,
             "use_amp_on_cuda": config.use_amp_on_cuda,
+            "refine_parent_crops": config.refine_parent_crops,
+            "min_parent_crop_area_ratio": config.min_parent_crop_area_ratio,
+            "crop_padding_ratio": config.crop_padding_ratio,
         },
     }
     if metrics is not None:
@@ -409,6 +445,9 @@ def load_checkpoint(
         device=device,
         use_amp_on_cuda=bool(raw_cfg.get("use_amp_on_cuda", True)),
         weights_path=path,
+        refine_parent_crops=bool(raw_cfg.get("refine_parent_crops", True)),
+        min_parent_crop_area_ratio=float(raw_cfg.get("min_parent_crop_area_ratio", 0.22)),
+        crop_padding_ratio=float(raw_cfg.get("crop_padding_ratio", 0.25)),
     )
     model = HierarchicalMaskNet(base_channels=cfg.base_channels).to(target_device)
     model.load_state_dict(checkpoint["state_dict"])
@@ -554,31 +593,181 @@ class NeuralFpnDetector:
         if not parents:
             return []
 
-        parent_union = np.zeros((height, width), dtype=bool)
+        image_area = float(max(height * width, 1))
+        needs_refine = self.config.refine_parent_crops and (
+            len(parents) > 1
+            or any(
+                float(np.count_nonzero(p.mask > 0)) / image_area
+                < self.config.min_parent_crop_area_ratio
+                for p in parents
+            )
+        )
+        if not needs_refine:
+            parent_union = np.zeros((height, width), dtype=bool)
+            for p in parents:
+                parent_union |= p.mask > 0
+
+            depth1_prob = np.where(parent_union, probs_np[1], 0.0).astype(np.float32)
+            depth2_prob = np.where(parent_union, probs_np[2], 0.0).astype(np.float32)
+
+            children_d1 = _extract_components(
+                depth1_prob,
+                boundary_map,
+                threshold=self.config.child_threshold,
+                boundary_weight=self.config.boundary_suppress_weight * 0.6,
+                min_area=self.config.min_child_area,
+                role="child",
+                class_label="depth1_part",
+                prefix="fpn_d1",
+            )
+            children_d2 = _extract_components(
+                depth2_prob,
+                boundary_map,
+                threshold=self.config.child_threshold,
+                boundary_weight=self.config.boundary_suppress_weight * 0.6,
+                min_area=self.config.min_child_area,
+                role="child",
+                class_label="depth2_part",
+                prefix="fpn_d2",
+            )
+            return [*parents, *children_d1, *children_d2]
+
+        # Pass 2: batched square padded crop refinement per parent
+        crop_windows: list[tuple[int, int, int, int]] = []
+        crop_tensors: list[torch.Tensor] = []
         for p in parents:
-            parent_union |= p.mask > 0
+            bw = p.bbox.width
+            bh = p.bbox.height
+            side = max(32, round(max(bw, bh) * (1.0 + 2.0 * self.config.crop_padding_ratio)))
+            cx = p.bbox.x + 0.5 * bw
+            cy = p.bbox.y + 0.5 * bh
+            half = 0.5 * float(side)
+            rx0 = max(0, round(cx - half))
+            ry0 = max(0, round(cy - half))
+            rx1 = min(width, rx0 + side)
+            ry1 = min(height, ry0 + side)
+            rx0 = max(0, rx1 - side)
+            ry0 = max(0, ry1 - side)
+            crop_windows.append((rx0, ry0, rx1, ry1))
+            crop_tensors.append(
+                _preprocess_rgb(image_rgb[ry0:ry1, rx0:rx1], self.config.input_size)
+            )
 
-        depth1_prob = np.where(parent_union, probs_np[1], 0.0).astype(np.float32)
-        depth2_prob = np.where(parent_union, probs_np[2], 0.0).astype(np.float32)
+        crop_batch = torch.stack(crop_tensors, dim=0).to(self.device)
+        with torch.inference_mode():
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                c_seg_logits, c_cls_logits = self.model(crop_batch)
+            c_probs_all = torch.sigmoid(c_seg_logits).float()
 
-        children_d1 = _extract_components(
-            depth1_prob,
-            boundary_map,
-            threshold=self.config.child_threshold,
-            boundary_weight=self.config.boundary_suppress_weight * 0.6,
-            min_area=self.config.min_child_area,
-            role="child",
-            class_label="depth1_part",
-            prefix="fpn_d1",
-        )
-        children_d2 = _extract_components(
-            depth2_prob,
-            boundary_map,
-            threshold=self.config.child_threshold,
-            boundary_weight=self.config.boundary_suppress_weight * 0.6,
-            min_area=self.config.min_child_area,
-            role="child",
-            class_label="depth2_part",
-            prefix="fpn_d2",
-        )
-        return [*parents, *children_d1, *children_d2]
+        refined_parents: list[DetectedRegion] = []
+        all_children_d1: list[DetectedRegion] = []
+        all_children_d2: list[DetectedRegion] = []
+        for idx, (p, (rx0, ry0, rx1, ry1)) in enumerate(zip(parents, crop_windows, strict=True)):
+            ch_px = max(1, ry1 - ry0)
+            cw_px = max(1, rx1 - rx0)
+            c_probs = (
+                func.interpolate(
+                    c_probs_all[idx : idx + 1],
+                    size=(ch_px, cw_px),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float32)
+            )
+
+            p_cls_idx = int(torch.argmax(c_cls_logits[idx]).item())
+            p_arch = (
+                ARCHETYPE_LABELS[p_cls_idx] if p_cls_idx < len(ARCHETYPE_LABELS) else p.class_label
+            )
+
+            # Refine parent mask inside crop when valid; fall back to Pass 1 parent mask.
+            refined_parent = DetectedRegion(
+                region_id=p.region_id,
+                class_label=p_arch,
+                role="parent",
+                confidence=p.confidence,
+                bbox=p.bbox,
+                mask=p.mask,
+                contour_points=p.contour_points,
+                pose=p.pose,
+            )
+            full_p_mask = p.mask
+            local_p_candidates = _extract_components(
+                c_probs[0],
+                c_probs[3],
+                threshold=self.config.parent_threshold,
+                boundary_weight=self.config.boundary_suppress_weight,
+                min_area=max(32.0, self.config.min_parent_area * 0.5),
+                role="parent",
+                class_label=p_arch,
+                prefix=f"fpn_rp_{idx}",
+            )
+            if local_p_candidates:
+                pass1_crop_bool = p.mask[ry0:ry1, rx0:rx1] > 0
+                best_cand = max(
+                    local_p_candidates,
+                    key=lambda c: int(np.count_nonzero((c.mask > 0) & pass1_crop_bool)),
+                )
+                inter = int(np.count_nonzero((best_cand.mask > 0) & pass1_crop_bool))
+                if inter >= 0.50 * max(int(np.count_nonzero(pass1_crop_bool)), 1):
+                    canvas_p = np.zeros((height, width), dtype=np.uint8)
+                    canvas_p[ry0:ry1, rx0:rx1] = best_cand.mask
+                    try:
+                        c_pts, c_bbox, c_pose, _ = mask_to_contour_and_pose(
+                            canvas_p,
+                            min_area=self.config.min_parent_area,
+                        )
+                        refined_parent = DetectedRegion(
+                            region_id=p.region_id,
+                            class_label=p_arch,
+                            role="parent",
+                            confidence=best_cand.confidence,
+                            bbox=c_bbox,
+                            mask=canvas_p,
+                            contour_points=c_pts,
+                            pose=c_pose,
+                        )
+                        full_p_mask = canvas_p
+                    except ValueError:
+                        pass
+            refined_parents.append(refined_parent)
+
+            p_bool = full_p_mask > 0
+            d1_canvas = np.zeros((height, width), dtype=np.float32)
+            d2_canvas = np.zeros((height, width), dtype=np.float32)
+            edge_canvas = np.zeros((height, width), dtype=np.float32)
+            d1_canvas[ry0:ry1, rx0:rx1] = c_probs[1]
+            d2_canvas[ry0:ry1, rx0:rx1] = c_probs[2]
+            edge_canvas[ry0:ry1, rx0:rx1] = c_probs[3]
+            d1_canvas[~p_bool] = 0.0
+            d2_canvas[~p_bool] = 0.0
+
+            all_children_d1.extend(
+                _extract_components(
+                    d1_canvas,
+                    edge_canvas,
+                    threshold=self.config.child_threshold,
+                    boundary_weight=self.config.boundary_suppress_weight * 0.6,
+                    min_area=self.config.min_child_area,
+                    role="child",
+                    class_label="depth1_part",
+                    prefix=f"fpn_p{idx}_d1",
+                )
+            )
+            all_children_d2.extend(
+                _extract_components(
+                    d2_canvas,
+                    edge_canvas,
+                    threshold=self.config.child_threshold,
+                    boundary_weight=self.config.boundary_suppress_weight * 0.6,
+                    min_area=self.config.min_child_area,
+                    role="child",
+                    class_label="depth2_part",
+                    prefix=f"fpn_p{idx}_d2",
+                )
+            )
+
+        return [*refined_parents, *all_children_d1, *all_children_d2]

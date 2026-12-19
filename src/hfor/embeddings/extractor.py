@@ -113,40 +113,62 @@ def _pool_patch_grid_with_mask(
     return _normalize_vector(patch_grid[gy, gx], normalize=normalize)
 
 
-def _extract_foreground_patch_vectors(
+def _extract_foreground_patch_data(
     patch_grid: NDArray[np.float32],
     mask: NDArray[np.uint8],
     *,
+    crop_window: tuple[int, int, int, int],
     normalize: bool,
-    max_patches: int = 128,
-) -> NDArray[np.float32]:
-    """Extract ``(K, D)`` foreground patch vectors inside ``mask`` without dilution."""
+    max_patches: int = 384,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """Extract foreground ``(vectors, local_uv, canonical_bboxes)`` inside ``mask``."""
     h_p, w_p, dim = patch_grid.shape
     mask_f = (mask > 0).astype(np.float32)
+    fg_mask: NDArray[np.bool_]
     if float(np.count_nonzero(mask_f > 0.0)) <= 0.0:
-        flat = patch_grid.reshape(-1, dim)
+        fg_mask = np.ones((h_p, w_p), dtype=bool)
     else:
         weights = cv2.resize(mask_f, (w_p, h_p), interpolation=cv2.INTER_AREA)
         fg_mask = weights >= 0.35
         if not np.any(fg_mask):
             fg_mask = weights > 0.0
-        if np.any(fg_mask):
-            flat = patch_grid[fg_mask]
-        else:
+        if not np.any(fg_mask):
             ys, xs = np.nonzero(mask_f > 0.0)
             mh, mw = mask.shape[:2]
             gy = max(0, min(h_p - 1, round((float(np.mean(ys)) / max(float(mh), 1.0)) * (h_p - 1))))
             gx = max(0, min(w_p - 1, round((float(np.mean(xs)) / max(float(mw), 1.0)) * (w_p - 1))))
-            flat = patch_grid[gy : gy + 1, gx]
+            fg_mask = np.zeros((h_p, w_p), dtype=bool)
+            fg_mask[gy, gx] = True
 
-    arr = np.asarray(flat, dtype=np.float32)
+    ys_g, xs_g = np.nonzero(fg_mask)
+    arr = np.asarray(patch_grid[ys_g, xs_g], dtype=np.float32).reshape(-1, dim)
+
+    xs_f = xs_g.astype(np.float32)
+    ys_f = ys_g.astype(np.float32)
+    u_lo, u_hi = float(np.min(xs_f)), float(np.max(xs_f))
+    v_lo, v_hi = float(np.min(ys_f)), float(np.max(ys_f))
+    u_norm = 2.0 * (xs_f - u_lo) / (u_hi - u_lo) - 1.0 if u_hi > u_lo else np.zeros_like(xs_f)
+    v_norm = 2.0 * (ys_f - v_lo) / (v_hi - v_lo) - 1.0 if v_hi > v_lo else np.zeros_like(ys_f)
+    positions = np.stack([u_norm, v_norm], axis=1).astype(np.float32)
+
+    rx0, ry0, rx1, ry1 = crop_window
+    cw = float(max(rx1 - rx0, 1))
+    ch = float(max(ry1 - ry0, 1))
+    cx0 = float(rx0) + (xs_f / float(w_p)) * cw
+    cx1 = float(rx0) + ((xs_f + 1.0) / float(w_p)) * cw
+    cy0 = float(ry0) + (ys_f / float(h_p)) * ch
+    cy1 = float(ry0) + ((ys_f + 1.0) / float(h_p)) * ch
+    bboxes = np.stack([cx0, cy0, cx1, cy1], axis=1).astype(np.float32)
+
     if arr.shape[0] > max_patches:
         step_idx = np.linspace(0, arr.shape[0] - 1, num=max_patches, dtype=np.int64)
         arr = arr[step_idx]
+        positions = positions[step_idx]
+        bboxes = bboxes[step_idx]
     if normalize and arr.shape[0] > 0:
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         arr = np.asarray(arr / np.maximum(norms, 1e-8), dtype=np.float32)
-    return arr
+    return arr, positions, bboxes
 
 
 def _extract_node_crop(
@@ -155,11 +177,11 @@ def _extract_node_crop(
     *,
     padding_ratio: float,
     min_crop_size: int,
-) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8], tuple[int, int, int, int]]:
     height, width = canonical_rgb.shape[:2]
     ys, xs = np.nonzero(node_mask > 0)
     if len(xs) == 0:
-        return canonical_rgb, node_mask
+        return canonical_rgb, node_mask, (0, 0, width, height)
 
     x0 = int(np.min(xs))
     y0 = int(np.min(ys))
@@ -182,7 +204,7 @@ def _extract_node_crop(
 
     rgb_crop = canonical_rgb[ry0:ry1, rx0:rx1].copy()
     mask_crop = node_mask[ry0:ry1, rx0:rx1].copy()
-    return rgb_crop, mask_crop
+    return rgb_crop, mask_crop, (rx0, ry0, rx1, ry1)
 
 
 class HierarchicalEmbeddingExtractor:
@@ -232,11 +254,12 @@ class HierarchicalEmbeddingExtractor:
         crop_node_ids: list[str] = []
         crop_rgbs: list[NDArray[np.uint8]] = []
         crop_masks: list[NDArray[np.uint8]] = []
+        crop_windows: list[tuple[int, int, int, int]] = []
         if mode in (NodeExtractionMode.FOCUSED_CROP, NodeExtractionMode.HYBRID):
             for node in graph.nodes:
                 if mode == NodeExtractionMode.HYBRID and node.parent_id is None:
                     continue
-                rgb_c, mask_c = _extract_node_crop(
+                rgb_c, mask_c, win_c = _extract_node_crop(
                     crop.canonical_rgb,
                     node_masks_canonical[node.node_id],
                     padding_ratio=self.config.crop_padding_ratio,
@@ -245,9 +268,12 @@ class HierarchicalEmbeddingExtractor:
                 crop_node_ids.append(node.node_id)
                 crop_rgbs.append(rgb_c)
                 crop_masks.append(mask_c)
+                crop_windows.append(win_c)
 
         crop_vecs: dict[str, NDArray[np.float32]] = {}
-        crop_patches: dict[str, NDArray[np.float32]] = {}
+        crop_patch_data: dict[
+            str, tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]
+        ] = {}
         if crop_rgbs:
             crop_out = self.encoder.encode_batch(crop_rgbs)
             for idx, nid in enumerate(crop_node_ids):
@@ -256,12 +282,15 @@ class HierarchicalEmbeddingExtractor:
                     crop_masks[idx],
                     normalize=norm_flag,
                 )
-                crop_patches[nid] = _extract_foreground_patch_vectors(
+                crop_patch_data[nid] = _extract_foreground_patch_data(
                     crop_out.patch_grids[idx],
                     crop_masks[idx],
+                    crop_window=crop_windows[idx],
                     normalize=norm_flag,
+                    max_patches=self.config.max_node_patches,
                 )
 
+        full_window = (0, 0, canvas_size, canvas_size)
         node_embeddings: dict[str, NodeEmbedding] = {}
         for node in graph.nodes:
             n_mask = node_masks_canonical[node.node_id]
@@ -287,13 +316,16 @@ class HierarchicalEmbeddingExtractor:
                     normalize=norm_flag,
                 )
 
-            node_patch_vecs = crop_patches.get(node.node_id)
-            if node_patch_vecs is None:
-                node_patch_vecs = _extract_foreground_patch_vectors(
+            patch_data = crop_patch_data.get(node.node_id)
+            if patch_data is None:
+                patch_data = _extract_foreground_patch_data(
                     dense_feature_map,
                     n_mask,
+                    crop_window=full_window,
                     normalize=norm_flag,
+                    max_patches=self.config.max_node_patches,
                 )
+            node_patch_vecs, node_patch_pos, node_patch_bboxes = patch_data
 
             rel_center = (
                 Point2D(x=0.0, y=0.0)
@@ -322,6 +354,8 @@ class HierarchicalEmbeddingExtractor:
                 vector=final_vec,
                 embedding_ref=emb_ref,
                 patch_vectors=node_patch_vecs,
+                patch_positions=node_patch_pos,
+                patch_canonical_bboxes=node_patch_bboxes,
             )
 
         tile_embeddings: list[TileEmbedding] = []

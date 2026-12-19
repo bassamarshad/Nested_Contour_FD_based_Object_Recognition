@@ -11,11 +11,27 @@ from hfor.benchmark import (
     BenchmarkConfig,
     BenchmarkMode,
     BenchmarkReport,
+    ComparativeBenchmarkReport,
     run_benchmark,
+    run_comparative_benchmark,
     save_benchmark_report,
+    save_comparative_report,
 )
 from hfor.cli import app
-from hfor.datasets import generate_dataset
+from hfor.datasets import (
+    AssemblyType,
+    RenderConfig,
+    generate_dataset,
+    generate_sample,
+    render_node_masks,
+)
+from hfor.embeddings import EmbeddingBackend
+from hfor.localization import (
+    DetectedRegion,
+    LocalizationBackend,
+    OracleMaskDetector,
+    mask_to_contour_and_pose,
+)
 from hfor.schema.graph import HierarchyGraph
 
 runner = CliRunner()
@@ -211,3 +227,103 @@ def test_phase4_cli_jepa_pipeline_inspect_and_benchmark(tmp_path: Path) -> None:
     assert bench_res.exit_code == 0, bench_res.stdout + bench_res.stderr
     assert (bench_out / "benchmark_report.json").is_file()
     assert (bench_out / "benchmark_report.md").is_file()
+
+
+def test_comparative_benchmark_dinov2_and_stub_detector(tmp_path: Path) -> None:
+    sample = generate_sample(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=5,
+        render_config=RenderConfig.nominal_textured(image_size=256),
+    )
+    masks = render_node_masks(sample.record.expected_graph)
+    stub_regions: list[DetectedRegion] = []
+    for node in sample.record.expected_graph.nodes:
+        mask = masks[node.node_id]
+        pts, bbox, pose, _ = mask_to_contour_and_pose(mask, min_area=4.0)
+        stub_regions.append(
+            DetectedRegion(
+                region_id=node.node_id,
+                class_label=node.class_label,
+                role="parent" if node.parent_id is None else "child",
+                confidence=0.95,
+                bbox=bbox,
+                mask=mask,
+                contour_points=pts,
+                pose=pose,
+            )
+        )
+    stub_det = OracleMaskDetector(regions=stub_regions)
+    stub_det.backend = LocalizationBackend.GDINO_SAM2
+
+    configs = [
+        (
+            "oracle+multiscale_patch",
+            BenchmarkConfig(
+                mode=BenchmarkMode.SYNTHETIC,
+                backend=LocalizationBackend.ORACLE,
+                encoder=EmbeddingBackend.MULTISCALE_PATCH,
+                train_per_archetype=3,
+                val_per_archetype=1,
+                eval_nominal_per_archetype=1,
+                anomalies_per_type=1,
+                image_size=256,
+                canvas_size=128,
+                tile_scales=(32, 64),
+                jepa_epochs=10,
+                run_ablation=False,
+                device="cpu",
+            ),
+        ),
+        (
+            "oracle+dinov2_offline",
+            BenchmarkConfig(
+                mode=BenchmarkMode.SYNTHETIC,
+                backend=LocalizationBackend.ORACLE,
+                encoder=EmbeddingBackend.DINOV2,
+                dinov2_pretrained=False,
+                dinov2_input_size=196,
+                dinov2_feature_layers=(-4, -1),
+                train_per_archetype=3,
+                val_per_archetype=1,
+                eval_nominal_per_archetype=1,
+                anomalies_per_type=1,
+                image_size=256,
+                canvas_size=128,
+                tile_scales=(64,),
+                jepa_epochs=10,
+                run_ablation=False,
+                device="cpu",
+            ),
+        ),
+    ]
+    comp_report = run_comparative_benchmark(configs)
+    assert len(comp_report.entries) == 2
+    out_dir = tmp_path / "comp_out"
+    json_path, md_path = save_comparative_report(comp_report, out_dir)
+    assert json_path.is_file()
+    assert md_path.is_file()
+    reloaded = ComparativeBenchmarkReport.model_validate_json(json_path.read_text(encoding="utf-8"))
+    assert len(reloaded.entries) == 2
+    assert "synthetic_nominal_textured" in md_path.read_text(encoding="utf-8")
+
+    # Verify injected stub detector works for non-oracle backends
+    stub_report = run_benchmark(
+        BenchmarkConfig(
+            mode=BenchmarkMode.SYNTHETIC,
+            backend=LocalizationBackend.GDINO_SAM2,
+            encoder=EmbeddingBackend.MULTISCALE_PATCH,
+            train_per_archetype=3,
+            val_per_archetype=1,
+            eval_nominal_per_archetype=1,
+            anomalies_per_type=1,
+            image_size=256,
+            canvas_size=128,
+            tile_scales=(32, 64),
+            jepa_epochs=10,
+            run_ablation=False,
+            device="cpu",
+        ),
+        detector=stub_det,
+    )
+    assert stub_report.synthetic is not None
+    assert stub_report.synthetic.nominal_count == 3

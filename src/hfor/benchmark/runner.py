@@ -18,6 +18,8 @@ from hfor.benchmark.types import (
     BenchmarkConfig,
     BenchmarkMode,
     BenchmarkReport,
+    ComparativeBenchmarkEntry,
+    ComparativeBenchmarkReport,
     LatencyTelemetry,
     ModalityAblationRow,
     MultiObjectBenchmarkResult,
@@ -43,6 +45,8 @@ from hfor.embeddings.types import Dinov2Config, EmbeddingConfig, MultiScalePatch
 from hfor.jepa.types import JepaTrainConfig
 from hfor.localization import (
     CanonicalizeConfig,
+    GroundingDinoSam2Config,
+    GroundingDinoSam2Detector,
     HierarchicalLocalizer,
     LocalizationBackend,
     LocalizationPipelineConfig,
@@ -51,7 +55,10 @@ from hfor.localization import (
     NeuralFpnDetector,
     NeuralFpnTrainConfig,
     OracleMaskDetector,
+    RegionDetector,
     TilingConfig,
+    YoloSam2Config,
+    YoloSam2Detector,
     train_neural_localizer,
 )
 from hfor.runtime import detect_device
@@ -109,6 +116,12 @@ def _build_embedding_config(config: BenchmarkConfig, resolved_device: str) -> Em
         backend=config.encoder,
         dinov2=Dinov2Config(
             model_name=config.dinov2_model,
+            input_size=config.dinov2_input_size,
+            feature_layers=config.dinov2_feature_layers,
+            pretrained=config.dinov2_pretrained,
+            checkpoint_path=config.dinov2_checkpoint,
+            local_files_only=config.dinov2_local_files_only,
+            model_dir=config.model_dir,
             device=resolved_device,
         ),
         multiscale_patch=MultiScalePatchConfig(device=resolved_device),
@@ -199,7 +212,7 @@ def _localize_sample(
     sample: GeneratedSample,
     *,
     backend: LocalizationBackend,
-    shared_fpn: NeuralFpnDetector | None,
+    shared_detector: RegionDetector | None,
     pipeline_cfg: LocalizationPipelineConfig,
 ) -> tuple[LocalizedObjectResult | None, float]:
     t0 = time.perf_counter()
@@ -209,8 +222,8 @@ def _localize_sample(
         loc = localizer.localize_single(sample.image, source_image_id=sample.record.sample_id)
         return loc, (time.perf_counter() - t0) * 1000.0
 
-    assert shared_fpn is not None
-    localizer = HierarchicalLocalizer(shared_fpn, config=pipeline_cfg)
+    assert shared_detector is not None
+    localizer = HierarchicalLocalizer(shared_detector, config=pipeline_cfg)
     scene = localizer.localize_scene(sample.image, source_image_id=sample.record.sample_id)
     elapsed = (time.perf_counter() - t0) * 1000.0
     if not scene.objects:
@@ -225,7 +238,7 @@ def _evaluate_split(
     *,
     pipeline: Pass2AnomalyPipeline,
     backend: LocalizationBackend,
-    shared_fpn: NeuralFpnDetector | None,
+    shared_detector: RegionDetector | None,
     loc_cfg: LocalizationPipelineConfig,
     render_overlays: bool,
     device: str,
@@ -238,7 +251,7 @@ def _evaluate_split(
         loc, loc_ms = _localize_sample(
             sample,
             backend=backend,
-            shared_fpn=shared_fpn,
+            shared_detector=shared_detector,
             pipeline_cfg=loc_cfg,
         )
         if loc is None:
@@ -404,6 +417,7 @@ def _compute_modality_ablation(
     records: Sequence[_EvalRecord],
     *,
     mem_trigger: float = 1.25,
+    slot_mem_trigger: float = 1.08,
     jepa_trigger: float = 1.0,
     struct_trigger: float = 1.0,
 ) -> tuple[ModalityAblationRow, ...]:
@@ -417,7 +431,13 @@ def _compute_modality_ablation(
         if rec.result is None:
             return False
         if modality == "S_mem only":
-            return rec.result.max_memory_score >= mem_trigger
+            root_id = rec.result.graph.root_node_id
+            return rec.result.max_memory_score >= mem_trigger or any(
+                nid != root_id
+                and ns.primary_modality == "memory_bank"
+                and ns.memory_bank_score >= slot_mem_trigger
+                for nid, ns in rec.result.node_scores.items()
+            )
         if modality == "S_JEPA only":
             return rec.result.max_jepa_score >= jepa_trigger
         if modality == "S_struct only":
@@ -479,7 +499,7 @@ def _evaluate_multi_object(
     *,
     pipeline: Pass2AnomalyPipeline,
     backend: LocalizationBackend,
-    shared_fpn: NeuralFpnDetector | None,
+    shared_detector: RegionDetector | None,
     loc_cfg: LocalizationPipelineConfig,
     image_size: int,
     eval_seed: int,
@@ -568,8 +588,8 @@ def _evaluate_multi_object(
                 loc = localizer.localize_single(scene.image, source_image_id=rec.sample_id)
                 preds.append(pipeline.inspect_localized(loc))
         else:
-            assert shared_fpn is not None
-            localizer = HierarchicalLocalizer(shared_fpn, config=loc_cfg)
+            assert shared_detector is not None
+            localizer = HierarchicalLocalizer(shared_detector, config=loc_cfg)
             _, preds = pipeline.inspect_scene(scene.image, localizer, source_image_id=scene_id)
         scene_times.append((time.perf_counter() - t0) * 1000.0)
 
@@ -620,6 +640,7 @@ def run_benchmark(
     config: BenchmarkConfig | None = None,
     *,
     data_dir: Path | None = None,
+    detector: RegionDetector | None = None,
 ) -> BenchmarkReport:
     """Execute Pass 2 vs. Pass 1 benchmarks across synthetic, stress, multi-object, and dataset."""
     cfg = config if config is not None else BenchmarkConfig()
@@ -647,37 +668,60 @@ def run_benchmark(
     )
 
     t_fit_start = time.perf_counter()
-    shared_fpn: NeuralFpnDetector | None = None
-    if cfg.backend == LocalizationBackend.NEURAL_FPN:
-        fpn_model, _ = train_neural_localizer(
-            train_samples,
-            config=NeuralFpnTrainConfig(
-                epochs=cfg.fpn_epochs,
-                input_size=min(cfg.image_size, 256),
-                seed=cfg.train_seed,
-                device=resolved_device,
-            ),
-        )
-        shared_fpn = NeuralFpnDetector(
-            model=fpn_model,
-            config=NeuralFpnConfig(
-                input_size=min(cfg.image_size, 256),
-                device=resolved_device,
-            ),
-        )
-    elif cfg.backend != LocalizationBackend.ORACLE:
-        msg = (
-            f"Benchmark backend {cfg.backend.value!r} requires pre-mounted weights; "
-            "use oracle or neural_fpn."
-        )
-        raise ValueError(msg)
+    shared_detector: RegionDetector | None = detector
+    if shared_detector is None:
+        if cfg.backend == LocalizationBackend.NEURAL_FPN:
+            if cfg.fpn_weights is not None:
+                shared_detector = NeuralFpnDetector(
+                    config=NeuralFpnConfig(
+                        weights_path=cfg.fpn_weights,
+                        device=resolved_device,
+                    )
+                )
+            else:
+                fpn_model, _ = train_neural_localizer(
+                    train_samples,
+                    config=NeuralFpnTrainConfig(
+                        epochs=cfg.fpn_epochs,
+                        input_size=min(cfg.image_size, 256),
+                        seed=cfg.train_seed,
+                        device=resolved_device,
+                    ),
+                )
+                shared_detector = NeuralFpnDetector(
+                    model=fpn_model,
+                    config=NeuralFpnConfig(
+                        input_size=min(cfg.image_size, 256),
+                        device=resolved_device,
+                    ),
+                )
+        elif cfg.backend == LocalizationBackend.GDINO_SAM2:
+            shared_detector = GroundingDinoSam2Detector(
+                config=GroundingDinoSam2Config(
+                    model_dir=cfg.model_dir,
+                    local_files_only=cfg.dinov2_local_files_only,
+                    device=resolved_device,
+                )
+            )
+        elif cfg.backend == LocalizationBackend.YOLO_SAM2:
+            shared_detector = YoloSam2Detector(
+                config=YoloSam2Config(
+                    yolo_weights=cfg.yolo_weights or (cfg.model_dir / "yolo11n-seg.pt"),
+                    sam2_weights=cfg.sam_weights,
+                    local_files_only=cfg.dinov2_local_files_only,
+                    device=resolved_device,
+                )
+            )
+        elif cfg.backend != LocalizationBackend.ORACLE:
+            msg = f"Unsupported benchmark backend: {cfg.backend.value!r}."
+            raise ValueError(msg)
 
     train_localized: list[LocalizedObjectResult] = []
     for sample in train_samples:
         loc, _ = _localize_sample(
             sample,
             backend=cfg.backend,
-            shared_fpn=shared_fpn,
+            shared_detector=shared_detector,
             pipeline_cfg=loc_cfg,
         )
         if loc is not None:
@@ -688,7 +732,7 @@ def run_benchmark(
         loc, _ = _localize_sample(
             sample,
             backend=cfg.backend,
-            shared_fpn=shared_fpn,
+            shared_detector=shared_detector,
             pipeline_cfg=loc_cfg,
         )
         if loc is not None:
@@ -722,7 +766,7 @@ def run_benchmark(
             synth_samples,
             pipeline=pipeline,
             backend=cfg.backend,
-            shared_fpn=shared_fpn,
+            shared_detector=shared_detector,
             loc_cfg=loc_cfg,
             render_overlays=cfg.render_overlays,
             device=resolved_device,
@@ -731,6 +775,7 @@ def run_benchmark(
             ablation_rows = _compute_modality_ablation(
                 synth_recs,
                 mem_trigger=pipeline.fused_scorer.config.mem_trigger,
+                slot_mem_trigger=pipeline.fused_scorer.config.slot_mem_trigger,
                 jepa_trigger=pipeline.fused_scorer.config.jepa_trigger,
                 struct_trigger=pipeline.fused_scorer.config.struct_trigger,
             )
@@ -750,12 +795,34 @@ def run_benchmark(
             render_config=stress_render,
             prefix="stress_val",
         )
+        stress_detector: RegionDetector | None = shared_detector
+        if (
+            cfg.backend == LocalizationBackend.NEURAL_FPN
+            and detector is None
+            and cfg.fpn_weights is None
+        ):
+            stress_fpn_model, _ = train_neural_localizer(
+                stress_train_samples,
+                config=NeuralFpnTrainConfig(
+                    epochs=cfg.fpn_epochs,
+                    input_size=min(cfg.image_size, 256),
+                    seed=cfg.train_seed + 3000,
+                    device=resolved_device,
+                ),
+            )
+            stress_detector = NeuralFpnDetector(
+                model=stress_fpn_model,
+                config=NeuralFpnConfig(
+                    input_size=min(cfg.image_size, 256),
+                    device=resolved_device,
+                ),
+            )
         stress_train_locs: list[LocalizedObjectResult] = []
         for s in stress_train_samples:
             loc, _ = _localize_sample(
                 s,
                 backend=cfg.backend,
-                shared_fpn=shared_fpn,
+                shared_detector=stress_detector,
                 pipeline_cfg=loc_cfg,
             )
             if loc is not None:
@@ -765,7 +832,7 @@ def run_benchmark(
             loc, _ = _localize_sample(
                 s,
                 backend=cfg.backend,
-                shared_fpn=shared_fpn,
+                shared_detector=stress_detector,
                 pipeline_cfg=loc_cfg,
             )
             if loc is not None:
@@ -793,7 +860,7 @@ def run_benchmark(
             stress_samples,
             pipeline=stress_pipeline,
             backend=cfg.backend,
-            shared_fpn=shared_fpn,
+            shared_detector=stress_detector,
             loc_cfg=loc_cfg,
             render_overlays=cfg.render_overlays,
             device=resolved_device,
@@ -804,7 +871,7 @@ def run_benchmark(
         multi_res = _evaluate_multi_object(
             pipeline=pipeline,
             backend=cfg.backend,
-            shared_fpn=shared_fpn,
+            shared_detector=shared_detector,
             loc_cfg=loc_cfg,
             image_size=cfg.image_size,
             eval_seed=cfg.eval_seed,
@@ -825,7 +892,7 @@ def run_benchmark(
                     loc, _ = _localize_sample(
                         s,
                         backend=cfg.backend,
-                        shared_fpn=shared_fpn,
+                        shared_detector=shared_detector,
                         pipeline_cfg=loc_cfg,
                     )
                     if loc is not None:
@@ -846,7 +913,7 @@ def run_benchmark(
                 ds_samples,
                 pipeline=eval_pipeline,
                 backend=cfg.backend,
-                shared_fpn=shared_fpn,
+                shared_detector=shared_detector,
                 loc_cfg=loc_cfg,
                 render_overlays=cfg.render_overlays,
                 device=resolved_device,
@@ -985,4 +1052,158 @@ def save_benchmark_report(report: BenchmarkReport, output_dir: Path) -> tuple[Pa
     md_path = output_dir / "benchmark_report.md"
     json_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
     md_path.write_text(format_benchmark_markdown(report), encoding="utf-8")
+    return json_path, md_path
+
+
+def run_comparative_benchmark(
+    configs: Sequence[tuple[str, BenchmarkConfig]],
+    *,
+    data_dir: Path | None = None,
+    detectors: dict[str, RegionDetector] | None = None,
+) -> ComparativeBenchmarkReport:
+    """Execute a labeled matrix of benchmark configs and aggregate into one report."""
+    if not configs:
+        msg = "run_comparative_benchmark requires at least one (label, BenchmarkConfig) entry."
+        raise ValueError(msg)
+    entries: list[ComparativeBenchmarkEntry] = []
+    for label, cfg in configs:
+        det = detectors.get(label) if detectors is not None else None
+        report = run_benchmark(cfg, data_dir=data_dir, detector=det)
+        entries.append(
+            ComparativeBenchmarkEntry(
+                label=label,
+                backend=cfg.backend,
+                encoder=cfg.encoder,
+                dinov2_model=cfg.dinov2_model,
+                dinov2_pretrained=cfg.dinov2_pretrained,
+                report=report,
+            )
+        )
+    device_info = entries[0].report.device_info
+    return ComparativeBenchmarkReport(
+        package_version=__version__,
+        device_info=device_info,
+        entries=tuple(entries),
+    )
+
+
+def _find_anomaly_metric(
+    split: SplitBenchmarkResult | None,
+    atype: AnomalyType,
+) -> PerAnomalyMetrics | None:
+    if split is None:
+        return None
+    for row in split.per_anomaly:
+        if row.anomaly_type == atype:
+            return row
+    return None
+
+
+def format_comparative_markdown(report: ComparativeBenchmarkReport) -> str:
+    """Format a ``ComparativeBenchmarkReport`` matrix as Markdown comparison tables."""
+    lines: list[str] = [
+        "# Pass 2 Comparative Benchmark Matrix (`secondpass` Phase 5)",
+        "",
+        f"- **Device**: `{report.device_info.selected_device}` "
+        f"({report.device_info.device_name or 'CPU'})",
+        f"- **Package**: `hfor {report.package_version}`",
+        "",
+        "## `synthetic_nominal_textured` Comparison",
+        "",
+        (
+            "| Config | Backend | Encoder | TPR | FPR | F1 | App Det | App IoU | "
+            "JEPA Det | Mean ms | FPS | Peak VRAM |"
+        ),
+        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for entry in report.entries:
+        syn = entry.report.synthetic
+        if syn is None:
+            continue
+        app = _find_anomaly_metric(syn, AnomalyType.APPEARANCE_DEFECT)
+        jepa = _find_anomaly_metric(syn, AnomalyType.JEPA_CONTEXT_MISMATCH)
+        app_det = f"`{app.detection_rate * 100.0:.1f}%`" if app is not None else "—"
+        app_iou = f"`{app.mean_iou:.3f}`" if app is not None else "—"
+        jepa_det = f"`{jepa.detection_rate * 100.0:.1f}%`" if jepa is not None else "—"
+        vram = (
+            f"`{syn.latency.peak_vram_mb:.1f} MB`" if syn.latency.peak_vram_mb is not None else "—"
+        )
+        enc_label = (
+            f"{entry.encoder.value}{'*' if entry.dinov2_pretrained else ''}"
+            if entry.encoder.value == "dinov2"
+            else entry.encoder.value
+        )
+        lines.append(
+            f"| `{entry.label}` | `{entry.backend.value}` | `{enc_label}` | "
+            f"`{syn.tpr * 100.0:.1f}%` | `{syn.fpr * 100.0:.1f}%` | `{syn.f1 * 100.0:.1f}%` | "
+            f"{app_det} | {app_iou} | {jepa_det} | "
+            f"`{syn.latency.mean_total_ms:.1f}` | `{syn.latency.fps:.2f}` | {vram} |"
+        )
+
+    has_stress = any(e.report.stress is not None for e in report.entries)
+    if has_stress:
+        lines.extend(
+            [
+                "",
+                "## `cluttered_stress` Comparison",
+                "",
+                ("| Config | TPR | FPR | F1 | App Det | App IoU | Mean ms | FPS | Peak VRAM |"),
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for entry in report.entries:
+            st = entry.report.stress
+            if st is None:
+                continue
+            app = _find_anomaly_metric(st, AnomalyType.APPEARANCE_DEFECT)
+            app_det = f"`{app.detection_rate * 100.0:.1f}%`" if app is not None else "—"
+            app_iou = f"`{app.mean_iou:.3f}`" if app is not None else "—"
+            vram = (
+                f"`{st.latency.peak_vram_mb:.1f} MB`"
+                if st.latency.peak_vram_mb is not None
+                else "—"
+            )
+            lines.append(
+                f"| `{entry.label}` | `{st.tpr * 100.0:.1f}%` | `{st.fpr * 100.0:.1f}%` | "
+                f"`{st.f1 * 100.0:.1f}%` | {app_det} | {app_iou} | "
+                f"`{st.latency.mean_total_ms:.1f}` | `{st.latency.fps:.2f}` | {vram} |"
+            )
+
+    has_multi = any(e.report.multi_object is not None for e in report.entries)
+    if has_multi:
+        lines.extend(
+            [
+                "",
+                "## `multi_object` Comparison",
+                "",
+                "| Config | Count Acc | Class Acc | Anomaly Acc | Scene ms | Obj ms |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for entry in report.entries:
+            mo = entry.report.multi_object
+            if mo is None:
+                continue
+            lines.append(
+                f"| `{entry.label}` | `{mo.count_accuracy * 100.0:.1f}%` | "
+                f"`{mo.class_accuracy * 100.0:.1f}%` | `{mo.anomaly_accuracy * 100.0:.1f}%` | "
+                f"`{mo.mean_scene_ms:.1f}` | `{mo.mean_object_ms:.1f}` |"
+            )
+
+    lines.append("")
+    lines.append("*`dinov2*` denotes pretrained weights loaded from `/models`.*")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def save_comparative_report(
+    report: ComparativeBenchmarkReport,
+    output_dir: Path,
+) -> tuple[Path, Path]:
+    """Write ``comparative_report.json`` and ``comparative_report.md`` into ``output_dir``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "comparative_report.json"
+    md_path = output_dir / "comparative_report.md"
+    json_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(format_comparative_markdown(report), encoding="utf-8")
     return json_path, md_path

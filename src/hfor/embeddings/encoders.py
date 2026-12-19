@@ -114,7 +114,11 @@ class TimmDinov2Encoder:
         self.config = config if config is not None else Dinov2Config()
         self.device = resolve_encoder_device(self.config.device)
         self.model_name = self.config.model_name
-        self.layer = self.config.layer
+        if self.config.feature_layers is not None and self.config.layer == "final_norm":
+            joined = "_".join(str(idx) for idx in self.config.feature_layers)
+            self.layer = f"layers_{joined}"
+        else:
+            self.layer = self.config.layer
 
         timm_mod: Any = timm
         timm_data_mod: Any = timm.data
@@ -201,6 +205,28 @@ class TimmDinov2Encoder:
             1, 3, 1, 1
         )
 
+    def _resolve_intermediate_indices(self, model_any: Any) -> list[int]:
+        layers = self.config.feature_layers
+        assert layers is not None
+        blocks = getattr(model_any, "blocks", None)
+        if blocks is None:
+            msg = (
+                f"Model '{self.model_name}' does not expose transformer blocks for feature_layers."
+            )
+            raise RuntimeError(msg)
+        n_blocks = len(blocks)
+        resolved: list[int] = []
+        for idx in layers:
+            pos = idx + n_blocks if idx < 0 else idx
+            if pos < 0 or pos >= n_blocks:
+                msg = (
+                    f"feature_layers index {idx} out of bounds for model '{self.model_name}' "
+                    f"with {n_blocks} blocks."
+                )
+                raise ValueError(msg)
+            resolved.append(pos)
+        return resolved
+
     def encode_batch(self, images_rgb: Sequence[NDArray[np.uint8]]) -> DenseFeatureOutput:
         """Encode RGB images into normalized global CLS tokens and ``(B, H_p, W_p, D)`` grids."""
         _validate_rgb_batch(images_rgb)
@@ -212,6 +238,11 @@ class TimmDinov2Encoder:
         grid_chunks: list[NDArray[np.float32]] = []
         use_amp = self.device.type == "cuda" and self.config.use_fp16_on_cuda
         model_any: Any = self.model
+        inter_indices = (
+            self._resolve_intermediate_indices(model_any)
+            if self.config.feature_layers is not None
+            else None
+        )
 
         with torch.inference_mode():
             for start in range(0, len(resized), self.config.batch_size):
@@ -223,26 +254,68 @@ class TimmDinov2Encoder:
                     / 255.0
                 )
                 tensor = (tensor - self._mean) / self._std
-                if use_amp:
-                    with torch.autocast(device_type="cuda", dtype=torch.float16):
-                        feats: torch.Tensor = model_any.forward_features(tensor)
+                if inter_indices is not None:
+                    if use_amp:
+                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                            inter_out: list[tuple[torch.Tensor, torch.Tensor]] = (
+                                model_any.get_intermediate_layers(
+                                    tensor,
+                                    n=inter_indices,
+                                    reshape=True,
+                                    return_prefix_tokens=True,
+                                    norm=True,
+                                )
+                            )
+                    else:
+                        inter_out = model_any.get_intermediate_layers(
+                            tensor,
+                            n=inter_indices,
+                            reshape=True,
+                            return_prefix_tokens=True,
+                            norm=True,
+                        )
+                    layer_grids: list[torch.Tensor] = []
+                    layer_cls: list[torch.Tensor] = []
+                    for spatial_bchw, prefix_toks in inter_out:
+                        grid_f32 = spatial_bchw.float().permute(0, 2, 3, 1).contiguous()
+                        grid_f32 = func.normalize(grid_f32, p=2.0, dim=-1, eps=1e-8)
+                        cls_tok = (
+                            prefix_toks[:, 0, :].float()
+                            if prefix_toks.ndim == 3
+                            else (prefix_toks.float())
+                        )
+                        cls_tok = func.normalize(cls_tok, p=2.0, dim=-1, eps=1e-8)
+                        layer_grids.append(grid_f32)
+                        layer_cls.append(cls_tok)
+                    patch_grid = torch.stack(layer_grids, dim=0).mean(dim=0)
+                    cls_tokens = torch.stack(layer_cls, dim=0).mean(dim=0)
+                    if patch_grid.shape[1] != grid_dim or patch_grid.shape[2] != grid_dim:
+                        msg = (
+                            f"Expected patch grid ({grid_dim}, {grid_dim}) for input_size={size} "
+                            f"and patch_size={self.patch_size}, got {tuple(patch_grid.shape[1:3])}."
+                        )
+                        raise RuntimeError(msg)
                 else:
-                    feats = model_any.forward_features(tensor)
+                    if use_amp:
+                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                            feats: torch.Tensor = model_any.forward_features(tensor)
+                    else:
+                        feats = model_any.forward_features(tensor)
 
-                feats_f32 = feats.float()
-                cls_tokens = feats_f32[:, 0, :]
-                patch_tokens = feats_f32[:, self.num_prefix_tokens :, :]
-                expected_tokens = grid_dim * grid_dim
-                if patch_tokens.shape[1] != expected_tokens:
-                    msg = (
-                        f"Expected {expected_tokens} patch tokens for input_size={size} and "
-                        f"patch_size={self.patch_size}, got {patch_tokens.shape[1]}."
+                    feats_f32 = feats.float()
+                    cls_tokens = feats_f32[:, 0, :]
+                    patch_tokens = feats_f32[:, self.num_prefix_tokens :, :]
+                    expected_tokens = grid_dim * grid_dim
+                    if patch_tokens.shape[1] != expected_tokens:
+                        msg = (
+                            f"Expected {expected_tokens} patch tokens for input_size={size} and "
+                            f"patch_size={self.patch_size}, got {patch_tokens.shape[1]}."
+                        )
+                        raise RuntimeError(msg)
+
+                    patch_grid = patch_tokens.reshape(
+                        patch_tokens.shape[0], grid_dim, grid_dim, self.embedding_dim
                     )
-                    raise RuntimeError(msg)
-
-                patch_grid = patch_tokens.reshape(
-                    patch_tokens.shape[0], grid_dim, grid_dim, self.embedding_dim
-                )
                 global_chunks.append(cls_tokens.cpu().numpy().astype(np.float32))
                 grid_chunks.append(patch_grid.cpu().numpy().astype(np.float32))
 
@@ -431,6 +504,30 @@ class MultiScalePatchEncoder:
             model_name=self.model_name,
             layer=self.layer,
         )
+
+
+def cache_dinov2_weights(
+    model_name: str = "vit_small_patch14_dinov2.lvd142m",
+    output_dir: Path = Path("/models"),
+    *,
+    overwrite: bool = False,
+) -> Path:
+    """Download a pretrained ``timm`` DINOv2 model once and save a ``weights_only=True`` ``.pt``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / f"{model_name}.pt"
+    if out_path.is_file() and not overwrite:
+        return out_path
+
+    timm_mod: Any = timm
+    model: nn.Module = timm_mod.create_model(
+        model_name,
+        pretrained=True,
+        num_classes=0,
+        dynamic_img_size=True,
+    )
+    cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    torch.save({"state_dict": cpu_state, "model_name": model_name}, out_path)
+    return out_path
 
 
 def build_encoder(config: EmbeddingConfig | None = None) -> DenseVisualEncoder:

@@ -7,6 +7,7 @@ from hfor.embeddings.encoders import (
     MultiScalePatchEncoder,
     TimmDinov2Encoder,
     build_encoder,
+    cache_dinov2_weights,
     resolve_encoder_device,
 )
 from hfor.embeddings.extractor import (
@@ -43,5 +44,6 @@ __all__ = [
     "attach_embeddings_to_graph",
     "build_embedding_ref",
     "build_encoder",
+    "cache_dinov2_weights",
     "resolve_encoder_device",
 ]
