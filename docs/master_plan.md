@@ -6,7 +6,7 @@ Modernize the 2016 nested-contour and Fourier Descriptor thesis (`Nested_Contour
 
 Pass 1 (`firstpass`) established the classical/geometric baseline and shared `HierarchyGraph` v1.0.0 schema. Pass 2 (`secondpass`) builds on that exact schema contract with **neural parent/child localization, dense self-supervised visual embeddings (DINOv2), FAISS nominal memory banks, and a PyTorch JEPA latent predictor** to catch subtle appearance defects and contextual mismatches alongside geometric anomalies.
 
-See [modernization_blueprint.md](research/modernization_blueprint.md) and [secondpass_handoff.md](research/secondpass_handoff.md) for the full conceptual and baseline foundation.
+See [modernization_blueprint.md](research/modernization_blueprint.md), [secondpass_handoff.md](research/secondpass_handoff.md), and [post_phase4_roadmap.md](research/post_phase4_roadmap.md) for the full conceptual, baseline, and post-Phase 4 expansion foundation.
 
 ---
 
