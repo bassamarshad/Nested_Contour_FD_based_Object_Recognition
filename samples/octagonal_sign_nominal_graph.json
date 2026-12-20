@@ -1,0 +1,743 @@
+{
+  "graph_id": "graph_octagonal_sign_nominal_val_000",
+  "schema_version": "1.0.0",
+  "source_image_id": "octagonal_sign_nominal_val_000",
+  "image_width": 256,
+  "image_height": 256,
+  "object_class": "octagonal_sign",
+  "root_node_id": "outer_octagon",
+  "canonical_frame": {
+    "center": {
+      "x": 128.0,
+      "y": 128.0
+    },
+    "width": 165.0,
+    "height": 165.0,
+    "angle_deg": 22.5
+  },
+  "nodes": [
+    {
+      "node_id": "outer_octagon",
+      "slot_id": "outer_octagon",
+      "class_label": "sign_body",
+      "parent_id": null,
+      "child_ids": [
+        "inner_field",
+        "top_mount_hole",
+        "bottom_mount_hole"
+      ],
+      "depth": 0,
+      "bbox": {
+        "x": 51.779938567818846,
+        "y": 51.77993856781883,
+        "width": 152.4401228643623,
+        "height": 152.4401228643623
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 128.0
+        },
+        "width": 165.0,
+        "height": 165.0,
+        "angle_deg": 22.5
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "scale_ratio": 1.0,
+        "orientation_delta_deg": 0.0,
+        "area_ratio": 1.0
+      },
+      "contour_points": [
+        {
+          "x": 204.22006143218115,
+          "y": 159.5713831701199
+        },
+        {
+          "x": 159.5713831701199,
+          "y": 204.22006143218115
+        },
+        {
+          "x": 96.4286168298801,
+          "y": 204.22006143218115
+        },
+        {
+          "x": 51.779938567818846,
+          "y": 159.5713831701199
+        },
+        {
+          "x": 51.779938567818846,
+          "y": 96.4286168298801
+        },
+        {
+          "x": 96.42861682988007,
+          "y": 51.779938567818846
+        },
+        {
+          "x": 159.5713831701199,
+          "y": 51.77993856781883
+        },
+        {
+          "x": 204.22006143218115,
+          "y": 96.42861682988007
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "inner_field",
+      "slot_id": "inner_field",
+      "class_label": "inner_cutout",
+      "parent_id": "outer_octagon",
+      "child_ids": [
+        "center_bar",
+        "upper_emblem",
+        "lower_emblem"
+      ],
+      "depth": 1,
+      "bbox": {
+        "x": 76.26274617936795,
+        "y": 76.26274617936794,
+        "width": 103.4745076412641,
+        "height": 103.47450764126411
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 128.0
+        },
+        "width": 112.0,
+        "height": 112.0,
+        "angle_deg": 22.5
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "scale_ratio": 0.6787878787878788,
+        "orientation_delta_deg": 0.0,
+        "area_ratio": 0.46075298438934803
+      },
+      "contour_points": [
+        {
+          "x": 179.73725382063205,
+          "y": 149.43027221244503
+        },
+        {
+          "x": 149.43027221244503,
+          "y": 179.73725382063205
+        },
+        {
+          "x": 106.56972778755497,
+          "y": 179.73725382063205
+        },
+        {
+          "x": 76.26274617936795,
+          "y": 149.43027221244503
+        },
+        {
+          "x": 76.26274617936795,
+          "y": 106.56972778755498
+        },
+        {
+          "x": 106.56972778755497,
+          "y": 76.26274617936795
+        },
+        {
+          "x": 149.430272212445,
+          "y": 76.26274617936794
+        },
+        {
+          "x": 179.73725382063205,
+          "y": 106.56972778755497
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "top_mount_hole",
+      "slot_id": "top_mount_hole",
+      "class_label": "mount_hole",
+      "parent_id": "outer_octagon",
+      "child_ids": [],
+      "depth": 1,
+      "bbox": {
+        "x": 122.5,
+        "y": 58.5,
+        "width": 11.0,
+        "height": 11.0
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 64.0
+        },
+        "width": 11.0,
+        "height": 11.0,
+        "angle_deg": 0.0
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": -0.17651970349080337,
+          "y": -0.42615626219357483
+        },
+        "scale_ratio": 0.070082181464042,
+        "orientation_delta_deg": -22.5,
+        "area_ratio": 0.004911512158758914
+      },
+      "contour_points": [
+        {
+          "x": 133.5,
+          "y": 64.0
+        },
+        {
+          "x": 133.41644264156713,
+          "y": 64.95506497716812
+        },
+        {
+          "x": 133.1683094143225,
+          "y": 65.88111078829118
+        },
+        {
+          "x": 132.76313972081442,
+          "y": 66.75
+        },
+        {
+          "x": 132.21324443715437,
+          "y": 67.53533185327596
+        },
+        {
+          "x": 131.53533185327598,
+          "y": 68.21324443715437
+        },
+        {
+          "x": 130.75,
+          "y": 68.76313972081442
+        },
+        {
+          "x": 129.88111078829118,
+          "y": 69.1683094143225
+        },
+        {
+          "x": 128.95506497716812,
+          "y": 69.41644264156714
+        },
+        {
+          "x": 128.0,
+          "y": 69.5
+        },
+        {
+          "x": 127.04493502283188,
+          "y": 69.41644264156714
+        },
+        {
+          "x": 126.11888921170882,
+          "y": 69.1683094143225
+        },
+        {
+          "x": 125.25,
+          "y": 68.76313972081442
+        },
+        {
+          "x": 124.46466814672404,
+          "y": 68.21324443715437
+        },
+        {
+          "x": 123.78675556284563,
+          "y": 67.53533185327598
+        },
+        {
+          "x": 123.23686027918559,
+          "y": 66.75
+        },
+        {
+          "x": 122.8316905856775,
+          "y": 65.88111078829118
+        },
+        {
+          "x": 122.58355735843286,
+          "y": 64.95506497716812
+        },
+        {
+          "x": 122.5,
+          "y": 64.0
+        },
+        {
+          "x": 122.58355735843286,
+          "y": 63.04493502283188
+        },
+        {
+          "x": 122.8316905856775,
+          "y": 62.11888921170882
+        },
+        {
+          "x": 123.23686027918559,
+          "y": 61.25
+        },
+        {
+          "x": 123.78675556284563,
+          "y": 60.46466814672404
+        },
+        {
+          "x": 124.46466814672404,
+          "y": 59.78675556284563
+        },
+        {
+          "x": 125.25,
+          "y": 59.23686027918559
+        },
+        {
+          "x": 126.11888921170882,
+          "y": 58.83169058567751
+        },
+        {
+          "x": 127.04493502283188,
+          "y": 58.583557358432856
+        },
+        {
+          "x": 128.0,
+          "y": 58.5
+        },
+        {
+          "x": 128.95506497716812,
+          "y": 58.583557358432856
+        },
+        {
+          "x": 129.88111078829118,
+          "y": 58.83169058567751
+        },
+        {
+          "x": 130.75,
+          "y": 59.23686027918559
+        },
+        {
+          "x": 131.53533185327598,
+          "y": 59.78675556284563
+        },
+        {
+          "x": 132.21324443715437,
+          "y": 60.46466814672404
+        },
+        {
+          "x": 132.76313972081442,
+          "y": 61.25
+        },
+        {
+          "x": 133.1683094143225,
+          "y": 62.11888921170882
+        },
+        {
+          "x": 133.41644264156713,
+          "y": 63.04493502283188
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "bottom_mount_hole",
+      "slot_id": "bottom_mount_hole",
+      "class_label": "mount_hole",
+      "parent_id": "outer_octagon",
+      "child_ids": [],
+      "depth": 1,
+      "bbox": {
+        "x": 122.5,
+        "y": 186.5,
+        "width": 11.0,
+        "height": 11.0
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 192.0
+        },
+        "width": 11.0,
+        "height": 11.0,
+        "angle_deg": 0.0
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": 0.17651970349080337,
+          "y": 0.42615626219357483
+        },
+        "scale_ratio": 0.070082181464042,
+        "orientation_delta_deg": -22.5,
+        "area_ratio": 0.004911512158758914
+      },
+      "contour_points": [
+        {
+          "x": 133.5,
+          "y": 192.0
+        },
+        {
+          "x": 133.41644264156713,
+          "y": 192.95506497716812
+        },
+        {
+          "x": 133.1683094143225,
+          "y": 193.88111078829118
+        },
+        {
+          "x": 132.76313972081442,
+          "y": 194.75
+        },
+        {
+          "x": 132.21324443715437,
+          "y": 195.53533185327598
+        },
+        {
+          "x": 131.53533185327598,
+          "y": 196.21324443715437
+        },
+        {
+          "x": 130.75,
+          "y": 196.76313972081442
+        },
+        {
+          "x": 129.88111078829118,
+          "y": 197.1683094143225
+        },
+        {
+          "x": 128.95506497716812,
+          "y": 197.41644264156713
+        },
+        {
+          "x": 128.0,
+          "y": 197.5
+        },
+        {
+          "x": 127.04493502283188,
+          "y": 197.41644264156713
+        },
+        {
+          "x": 126.11888921170882,
+          "y": 197.1683094143225
+        },
+        {
+          "x": 125.25,
+          "y": 196.76313972081442
+        },
+        {
+          "x": 124.46466814672404,
+          "y": 196.21324443715437
+        },
+        {
+          "x": 123.78675556284563,
+          "y": 195.53533185327598
+        },
+        {
+          "x": 123.23686027918559,
+          "y": 194.75
+        },
+        {
+          "x": 122.8316905856775,
+          "y": 193.88111078829118
+        },
+        {
+          "x": 122.58355735843286,
+          "y": 192.95506497716812
+        },
+        {
+          "x": 122.5,
+          "y": 192.0
+        },
+        {
+          "x": 122.58355735843286,
+          "y": 191.04493502283188
+        },
+        {
+          "x": 122.8316905856775,
+          "y": 190.11888921170882
+        },
+        {
+          "x": 123.23686027918559,
+          "y": 189.25
+        },
+        {
+          "x": 123.78675556284563,
+          "y": 188.46466814672402
+        },
+        {
+          "x": 124.46466814672404,
+          "y": 187.78675556284563
+        },
+        {
+          "x": 125.25,
+          "y": 187.23686027918558
+        },
+        {
+          "x": 126.11888921170882,
+          "y": 186.8316905856775
+        },
+        {
+          "x": 127.04493502283188,
+          "y": 186.58355735843287
+        },
+        {
+          "x": 128.0,
+          "y": 186.5
+        },
+        {
+          "x": 128.95506497716812,
+          "y": 186.58355735843287
+        },
+        {
+          "x": 129.88111078829118,
+          "y": 186.8316905856775
+        },
+        {
+          "x": 130.75,
+          "y": 187.23686027918558
+        },
+        {
+          "x": 131.53533185327598,
+          "y": 187.78675556284563
+        },
+        {
+          "x": 132.21324443715437,
+          "y": 188.46466814672402
+        },
+        {
+          "x": 132.76313972081442,
+          "y": 189.25
+        },
+        {
+          "x": 133.1683094143225,
+          "y": 190.11888921170882
+        },
+        {
+          "x": 133.41644264156713,
+          "y": 191.04493502283188
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "center_bar",
+      "slot_id": "center_bar",
+      "class_label": "center_bar",
+      "parent_id": "inner_field",
+      "child_ids": [],
+      "depth": 2,
+      "bbox": {
+        "x": 100.5,
+        "y": 122.0,
+        "width": 55.0,
+        "height": 12.0
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 128.0
+        },
+        "width": 55.0,
+        "height": 12.0,
+        "angle_deg": 0.0
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "scale_ratio": 0.2727793210073808,
+        "orientation_delta_deg": -22.5,
+        "area_ratio": 0.07440855796924768
+      },
+      "contour_points": [
+        {
+          "x": 100.5,
+          "y": 122.0
+        },
+        {
+          "x": 155.5,
+          "y": 122.0
+        },
+        {
+          "x": 155.5,
+          "y": 134.0
+        },
+        {
+          "x": 100.5,
+          "y": 134.0
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "upper_emblem",
+      "slot_id": "upper_emblem",
+      "class_label": "triangle_emblem",
+      "parent_id": "inner_field",
+      "child_ids": [],
+      "depth": 2,
+      "bbox": {
+        "x": 118.47372055837118,
+        "y": 90.0,
+        "width": 19.052558883257632,
+        "height": 16.5
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 101.0
+        },
+        "width": 16.500000000000007,
+        "height": 19.05255888325765,
+        "angle_deg": -90.0
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": -0.1097091628141084,
+          "y": -0.2648613487824185
+        },
+        "scale_ratio": 0.13311993803180752,
+        "orientation_delta_deg": -112.5,
+        "area_ratio": 0.017720917901592272
+      },
+      "contour_points": [
+        {
+          "x": 128.0,
+          "y": 90.0
+        },
+        {
+          "x": 137.52627944162882,
+          "y": 106.5
+        },
+        {
+          "x": 118.47372055837118,
+          "y": 106.5
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    },
+    {
+      "node_id": "lower_emblem",
+      "slot_id": "lower_emblem",
+      "class_label": "diamond_emblem",
+      "parent_id": "inner_field",
+      "child_ids": [],
+      "depth": 2,
+      "bbox": {
+        "x": 117.0,
+        "y": 144.0,
+        "width": 22.0,
+        "height": 22.0
+      },
+      "pose": {
+        "center": {
+          "x": 128.0,
+          "y": 155.0
+        },
+        "width": 22.0,
+        "height": 22.0,
+        "angle_deg": 0.0
+      },
+      "relative_geometry": {
+        "offset": {
+          "x": 0.1097091628141084,
+          "y": 0.2648613487824185
+        },
+        "scale_ratio": 0.16517608156769395,
+        "orientation_delta_deg": -22.5,
+        "area_ratio": 0.02728313792205748
+      },
+      "contour_points": [
+        {
+          "x": 128.0,
+          "y": 144.0
+        },
+        {
+          "x": 139.0,
+          "y": 155.0
+        },
+        {
+          "x": 128.0,
+          "y": 166.0
+        },
+        {
+          "x": 117.0,
+          "y": 155.0
+        }
+      ],
+      "descriptor_vector": {
+        "efd_coefficients": [],
+        "persoon_fu": [],
+        "geometric_moments": null,
+        "raw_vector": []
+      },
+      "statistical_scores": null,
+      "anomaly_flags": [],
+      "embedding_ref": null,
+      "jepa_residual": null
+    }
+  ],
+  "is_anomalous": false,
+  "anomaly_summary": [],
+  "metadata": {
+    "assembly_type": "octagonal_sign",
+    "colorway_id": "safety_crimson",
+    "background_kind": "clean_studio",
+    "low_contrast_mode": false,
+    "seed": 1043,
+    "split": "nominal_val",
+    "generator_version": "2.0.0"
+  }
+}
