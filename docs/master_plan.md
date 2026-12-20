@@ -26,7 +26,7 @@ Both branches are **clean orphan branches** with zero code imported from `master
 ## 3. Current Active Phase
 
 - **Active Branch**: `secondpass`
-- **Current Active Phase**: `Phase 5 Complete`
+- **Current Active Phase**: `Phase 6 Complete`
 
 ---
 
@@ -40,3 +40,4 @@ Both branches are **clean orphan branches** with zero code imported from `master
 | **Phase 3** | Dense Self-Supervised Visual Embeddings & FAISS Nominal Memory Bank | `done` | `timm` DINOv2/reg4 & offline `MultiScalePatchEncoder` dense node/sub-patch/tile embeddings (`EmbeddingRef`), per-archetype/slot/spatial-patch `faiss-cpu` nominal memory bank, LOO calibration, and $S_{\text{mem}}$ scoring + heatmaps |
 | **Phase 4** | PyTorch JEPA Latent Predictor, Fused Scoring, Residual Heatmaps & Benchmarks | `done` | PyTorch JEPA predictor $(z_{\text{parent}}, z_{\text{context}}, \Delta p) \rightarrow \hat{z}_{\text{child}}$ (`JepaResidual`, $S_{\text{JEPA}}$), fused scoring ($S_{\text{mem}} + S_{\text{JEPA}} + S_{\text{struct}}$), spatial residual heatmaps, and Pass 2 vs. Pass 1 cross-host benchmarks |
 | **Phase 5** | Pretrained Multi-Layer DINOv2 ViT-S/14, Micro-Appearance Localization & End-to-End Neural Localizer Benchmarks | `done` | Multi-layer DINOv2 (`feature_layers=(-4, -1)`) + offline `/models:ro` caching (`hfor models cache-dinov2`), vectorized spatially-grounded sub-patch FAISS bank, connected-component defect box localization (`localized_defect_bboxes`), isotropic child-PCA neural canonicalization, two-pass `NeuralFpnDetector` crop refinement, and `hfor benchmark-compare` cross-host matrix (`100.0%` TPR / `0.0%` FPR / `100.0%` F1 on RTX 4070 CUDA with `oracle + dinov2 (-4,-1)`) |
+| **Phase 6** | Real-World Industrial Dataset Ingestion (MVTec-AD / VisA / Custom), Pixel-Level Mask Evaluation & Pretrained Localizer Validation | `done` | Zero-schema-drift industrial ingestion adapters (`ingest_mvtec_ad`, `ingest_visa`, `ingest_custom_folder`) + read-only defect mask loader (`masks/<sample_id>.png`), root-only JEPA no-op support, leak-free `BenchmarkMode.DATASET`, pure-NumPy/OpenCV AUROC/AUPRO/Dice/IoU metrics, `transformers 5.x` `gdino_sam2`/`yolo_sam2` hardening & caching, DINOv2 `224` vs `336` ablation, and real MVTec-AD RTX 4070 CUDA validation (`tile` `1.0000` Img / `0.9242` Px AUROC, `bottle` `0.9979` / `0.9562`, `metal_nut` `full_frame` `1.0000` / `0.9831` / `0.9391` AUPRO at `194.9 MB` VRAM) |
