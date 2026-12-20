@@ -182,20 +182,6 @@ class TimmDinov2Encoder:
 
         self.model.to(self.device)
         self.model.eval()
-        self._compiled: bool = False
-        if self.config.compile_model and hasattr(torch, "compile"):
-            try:
-                compiled_mod = torch.compile(self.model, mode=self.config.compile_mode)
-                self.model = compiled_mod  # type: ignore[assignment]
-                self._compiled = True
-            except Exception as exc:
-                _LOGGER.warning(
-                    "torch.compile failed (%s); falling back to eager execution for %s.",
-                    exc,
-                    self.model_name,
-                )
-                self._compiled = False
-
         model_any: Any = self.model
         patch_embed = model_any.patch_embed
         raw_patch = patch_embed.patch_size
@@ -221,10 +207,25 @@ class TimmDinov2Encoder:
             1, 3, 1, 1
         )
 
+        self._compiled: bool = False
+        if self.config.compile_model and hasattr(torch, "compile"):
+            try:
+                compiled_mod = torch.compile(self.model, mode=self.config.compile_mode)
+                self.model = compiled_mod  # type: ignore[assignment]
+                self._compiled = True
+            except Exception as exc:
+                _LOGGER.warning(
+                    "torch.compile failed (%s); falling back to eager execution for %s.",
+                    exc,
+                    self.model_name,
+                )
+                self._compiled = False
+
     def _resolve_intermediate_indices(self, model_any: Any) -> list[int]:
         layers = self.config.feature_layers
         assert layers is not None
-        blocks = getattr(model_any, "blocks", None)
+        base_mod = getattr(model_any, "_orig_mod", model_any)
+        blocks = getattr(base_mod, "blocks", None)
         if blocks is None:
             msg = (
                 f"Model '{self.model_name}' does not expose transformer blocks for feature_layers."
