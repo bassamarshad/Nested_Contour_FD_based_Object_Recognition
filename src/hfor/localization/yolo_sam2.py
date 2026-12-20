@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,6 +58,42 @@ class YoloSam2Config(BaseModel):
     use_fp16_on_cuda: bool = True
     local_files_only: bool = True
     min_region_area: float = Field(default=24.0, ge=4.0, allow_inf_nan=False)
+
+
+def cache_yolo_weights(
+    model_dir: Path,
+    *,
+    yolo_model: str = "yolo11n-seg.pt",
+    sam2_model: str | None = None,
+) -> tuple[Path, Path | None]:
+    """Download and persist Ultralytics YOLO (and optional SAM 2) weights into ``model_dir``."""
+    import ultralytics
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    ultralytics_mod: Any = ultralytics
+
+    yolo_target = model_dir / Path(yolo_model).name
+    if not yolo_target.is_file():
+        yolo_obj = ultralytics_mod.YOLO(str(yolo_target))
+        ckpt_path = Path(str(getattr(yolo_obj, "ckpt_path", yolo_target)))
+        cwd_fallback = Path.cwd() / Path(yolo_model).name
+        if ckpt_path.is_file() and ckpt_path.resolve() != yolo_target.resolve():
+            shutil.copy2(ckpt_path, yolo_target)
+        elif cwd_fallback.is_file() and cwd_fallback.resolve() != yolo_target.resolve():
+            shutil.copy2(cwd_fallback, yolo_target)
+
+    sam_target: Path | None = None
+    if sam2_model is not None:
+        sam_target = model_dir / Path(sam2_model).name
+        if not sam_target.is_file():
+            sam_obj = ultralytics_mod.SAM(str(sam_target))
+            sam_ckpt = Path(str(getattr(sam_obj, "ckpt_path", sam_target)))
+            sam_cwd_fallback = Path.cwd() / Path(sam2_model).name
+            if sam_ckpt.is_file() and sam_ckpt.resolve() != sam_target.resolve():
+                shutil.copy2(sam_ckpt, sam_target)
+            elif sam_cwd_fallback.is_file() and sam_cwd_fallback.resolve() != sam_target.resolve():
+                shutil.copy2(sam_cwd_fallback, sam_target)
+    return yolo_target, sam_target
 
 
 def _box_to_mask(height: int, width: int, bbox: BoundingBox) -> NDArray[np.uint8]:
@@ -145,6 +183,7 @@ class YoloSam2Detector:
         boxes = getattr(res, "boxes", None)
         masks_obj = getattr(res, "masks", None)
         masks_data = masks_obj.data.detach().cpu().numpy() if masks_obj is not None else None
+        masks_xy = getattr(masks_obj, "xy", None) if masks_obj is not None else None
         if boxes is None or len(boxes) == 0:
             return detections
 
@@ -158,10 +197,20 @@ class YoloSam2Detector:
             cls_id = int(clss[idx])
             label = str(names.get(cls_id, f"class_{cls_id}"))
             mask: NDArray[np.uint8] | None = None
-            if masks_data is not None and idx < len(masks_data):
+            if masks_xy is not None and idx < len(masks_xy) and len(masks_xy[idx]) >= 3:
+                poly_mask = np.zeros((height, width), dtype=np.uint8)
+                pts = np.rint(np.asarray(masks_xy[idx], dtype=np.float64)).astype(np.int32)
+                cv2.fillPoly(poly_mask, [pts], 255.0, lineType=cv2.LINE_8)
+                if np.any(poly_mask):
+                    mask = poly_mask
+            if mask is None and masks_data is not None and idx < len(masks_data):
                 raw = (masks_data[idx] > 0.5).astype(np.uint8) * 255
-                if raw.shape == (height, width):
-                    mask = raw
+                if raw.shape != (height, width):
+                    raw = np.asarray(
+                        cv2.resize(raw, (width, height), interpolation=cv2.INTER_NEAREST),
+                        dtype=np.uint8,
+                    )
+                mask = raw
             detections.append(
                 YoloRawDetection(
                     bbox=BoundingBox(

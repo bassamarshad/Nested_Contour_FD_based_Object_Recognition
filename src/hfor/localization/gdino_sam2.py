@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias
 
+import cv2
 import numpy as np
 import torch
 from numpy.typing import NDArray
@@ -63,6 +65,110 @@ def _resolve_model_source(model_id: str, model_dir: Path) -> str:
     if candidate_short.exists():
         return str(candidate_short)
     return model_id
+
+
+def _call_post_process_grounded(
+    processor: Any,
+    outputs: Any,
+    input_ids: Any,
+    *,
+    box_threshold: float,
+    text_threshold: float,
+    target_sizes: list[tuple[int, int]],
+) -> Any:
+    """Call Grounding DINO post-processing cleanly across ``transformers`` 4.x and 5.x."""
+    fn = processor.post_process_grounded_object_detection
+    params: dict[str, inspect.Parameter]
+    try:
+        params = dict(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {"target_sizes": target_sizes}
+    if "threshold" in params and "box_threshold" not in params:
+        kwargs["threshold"] = box_threshold
+    elif "box_threshold" in params or has_var_kw:
+        kwargs["box_threshold"] = box_threshold
+    else:
+        kwargs["threshold"] = box_threshold
+    if "text_threshold" in params or has_var_kw:
+        kwargs["text_threshold"] = text_threshold
+    return fn(outputs, input_ids, **kwargs)
+
+
+def _call_post_process_masks(
+    processor: Any,
+    pred_masks: Any,
+    inputs: Any,
+) -> Any:
+    """Call SAM / SAM 2 mask post-processing cleanly across ``transformers`` 4.x and 5.x."""
+    fn = processor.post_process_masks
+    params: dict[str, inspect.Parameter]
+    try:
+        params = dict(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        params = {}
+    orig_sizes = inputs["original_sizes"].cpu()
+    if "reshaped_input_sizes" in inputs and "reshaped_input_sizes" in params:
+        return fn(pred_masks.cpu(), orig_sizes, inputs["reshaped_input_sizes"].cpu())
+    if "reshaped_input_sizes" in inputs and not params:
+        return fn(pred_masks.cpu(), orig_sizes, inputs["reshaped_input_sizes"].cpu())
+    return fn(pred_masks.cpu(), orig_sizes)
+
+
+def _to_binary_mask_u8(
+    selected: Any,
+    *,
+    height: int,
+    width: int,
+) -> NDArray[np.uint8]:
+    arr = selected.detach().cpu().numpy() if hasattr(selected, "detach") else np.asarray(selected)
+    if arr.ndim > 2:
+        arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])[0]
+    if arr.dtype == np.bool_:
+        mask_u8 = arr.astype(np.uint8) * 255
+    else:
+        mask_u8 = (arr > 0).astype(np.uint8) * 255
+    if mask_u8.shape != (height, width):
+        mask_u8 = np.asarray(
+            cv2.resize(mask_u8, (width, height), interpolation=cv2.INTER_NEAREST),
+            dtype=np.uint8,
+        )
+    return mask_u8
+
+
+def cache_gdino_sam2_weights(
+    model_dir: Path,
+    *,
+    detector_model_id: str = "IDEA-Research/grounding-dino-tiny",
+    sam_model_id: str = "facebook/sam2.1-hiera-tiny",
+) -> tuple[Path, Path]:
+    """Download and persist Grounding DINO + SAM 2 weights into ``model_dir`` for ``:ro`` use."""
+    from transformers import (
+        AutoModelForMaskGeneration,
+        AutoModelForZeroShotObjectDetection,
+        AutoProcessor,
+    )
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    proc_cls: Any = AutoProcessor
+    det_cls: Any = AutoModelForZeroShotObjectDetection
+    sam_cls: Any = AutoModelForMaskGeneration
+
+    det_target = model_dir / detector_model_id.split("/")[-1]
+    det_target.mkdir(parents=True, exist_ok=True)
+    det_proc = proc_cls.from_pretrained(detector_model_id, local_files_only=False)
+    det_model = det_cls.from_pretrained(detector_model_id, local_files_only=False)
+    det_proc.save_pretrained(det_target)
+    det_model.save_pretrained(det_target)
+
+    sam_target = model_dir / sam_model_id.split("/")[-1]
+    sam_target.mkdir(parents=True, exist_ok=True)
+    sam_proc = proc_cls.from_pretrained(sam_model_id, local_files_only=False)
+    sam_model = sam_cls.from_pretrained(sam_model_id, local_files_only=False)
+    sam_proc.save_pretrained(sam_target)
+    sam_model.save_pretrained(sam_target)
+    return det_target, sam_target
 
 
 def _box_fallback_mask(
@@ -187,7 +293,8 @@ class GroundingDinoSam2Detector:
             outputs = model(**inputs)
 
         height, width = image_rgb.shape[:2]
-        results = processor.post_process_grounded_object_detection(
+        results = _call_post_process_grounded(
+            processor,
             outputs,
             inputs.input_ids,
             box_threshold=self.config.box_threshold,
@@ -240,11 +347,7 @@ class GroundingDinoSam2Detector:
         ):
             outputs = model(**inputs)
 
-        post_masks = processor.post_process_masks(
-            outputs.pred_masks.cpu(),
-            inputs["original_sizes"].cpu(),
-            inputs["reshaped_input_sizes"].cpu(),
-        )
+        post_masks = _call_post_process_masks(processor, outputs.pred_masks, inputs)
         height, width = image_rgb.shape[:2]
         masks: list[NDArray[np.uint8]] = []
         if not post_masks:
@@ -260,14 +363,15 @@ class GroundingDinoSam2Detector:
             if cand.ndim == 3 and cand.shape[0] > 1:
                 best_k = 0
                 if iou_scores is not None:
-                    best_k = int(torch.argmax(iou_scores[0, idx]).item())
+                    score_slice = iou_scores[0, idx] if iou_scores.ndim >= 3 else iou_scores[idx]
+                    best_k = int(torch.argmax(score_slice).item())
                 selected = cand[best_k]
             elif cand.ndim == 3:
                 selected = cand[0]
             else:
                 selected = cand
-            mask_u8 = (selected.numpy() > 0).astype(np.uint8) * 255
-            if mask_u8.shape != (height, width):
+            mask_u8 = _to_binary_mask_u8(selected, height=height, width=width)
+            if int(np.count_nonzero(mask_u8)) == 0:
                 masks.append(_box_fallback_mask(height, width, proposal.bbox))
             else:
                 masks.append(mask_u8)

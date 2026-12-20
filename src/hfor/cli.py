@@ -29,9 +29,14 @@ from hfor.benchmark import (
     save_comparative_report,
 )
 from hfor.datasets import (
+    IndustrialIngestConfig,
+    IndustrialMaskMode,
     RenderConfig,
     generate_dataset,
     generate_sample,
+    ingest_custom_folder,
+    ingest_mvtec_ad,
+    ingest_visa,
     iter_dataset,
     list_archetypes,
     load_image_file,
@@ -69,6 +74,8 @@ from hfor.localization import (
     TilingConfig,
     YoloSam2Config,
     YoloSam2Detector,
+    cache_gdino_sam2_weights,
+    cache_yolo_weights,
     save_checkpoint,
     train_neural_localizer,
 )
@@ -453,6 +460,379 @@ def train_fpn_command(
     typer.echo(json.dumps(payload, indent=2))
 
 
+def _parse_csv_strings(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    parts = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return parts if parts else None
+
+
+def _build_ingest_detector(
+    mask_mode: IndustrialMaskMode,
+    *,
+    backend: str,
+    model_dir: Path,
+    fpn_weights: Path | None,
+    yolo_weights: Path | None,
+    sam_weights: Path | None,
+    parent_prompts: str | None,
+    child_prompts: str | None,
+    device: str,
+) -> RegionDetector | None:
+    if mask_mode != IndustrialMaskMode.LOCALIZER:
+        return None
+    resolved = LocalizationBackend(backend)
+    w = fpn_weights if resolved == LocalizationBackend.NEURAL_FPN else (yolo_weights or model_dir)
+    return _resolve_detector(
+        resolved,
+        weights=w,
+        sam_weights=sam_weights,
+        graph=None,
+        device=device,
+        model_dir=model_dir,
+        parent_prompts=_parse_csv_strings(parent_prompts),
+        child_prompts=_parse_csv_strings(child_prompts),
+    )
+
+
+@dataset_app.command("ingest-mvtec")
+def ingest_mvtec_command(
+    source: Annotated[
+        Path,
+        typer.Option("--source", help="MVTec-AD root or single category directory."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Output directory for validated HFOR dataset."),
+    ],
+    categories: Annotated[
+        str | None,
+        typer.Option("--categories", help="Optional comma-separated category filter."),
+    ] = None,
+    mask_mode: Annotated[
+        str,
+        typer.Option(
+            "--mask-mode",
+            help="Hierarchy extraction mode: full_frame, foreground_otsu, or localizer.",
+        ),
+    ] = IndustrialMaskMode.FULL_FRAME.value,
+    image_size: Annotated[
+        int | None,
+        typer.Option("--image-size", min=32, max=2048, help="Optional square resize."),
+    ] = None,
+    max_golden: Annotated[
+        int | None,
+        typer.Option("--max-golden", min=1, help="Optional cap per category for golden split."),
+    ] = None,
+    max_nominal: Annotated[
+        int | None,
+        typer.Option("--max-nominal", min=1, help="Optional cap per category for nominal_val."),
+    ] = None,
+    max_anomalies: Annotated[
+        int | None,
+        typer.Option("--max-anomalies", min=1, help="Optional cap per category for anomalies."),
+    ] = None,
+    extract_internal_parts: Annotated[
+        bool,
+        typer.Option(
+            "--extract-internal-parts/--no-internal-parts",
+            help="Extract depth=1 internal parts under foreground_otsu mode.",
+        ),
+    ] = False,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic RNG seed.")] = 42,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localizer backend when --mask-mode localizer."),
+    ] = LocalizationBackend.GDINO_SAM2.value,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional NeuralFpn checkpoint path."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
+    device: Annotated[str, typer.Option("--device", help="Target device.")] = "auto",
+) -> None:
+    """Ingest MVTec-AD categories into a validated HierarchyGraph v1.0.0 dataset."""
+    try:
+        resolved_mode = IndustrialMaskMode(mask_mode)
+        cfg = IndustrialIngestConfig(
+            mask_mode=resolved_mode,
+            categories=_parse_csv_strings(categories),
+            image_size=image_size,
+            max_golden_per_category=max_golden,
+            max_nominal_val_per_category=max_nominal,
+            max_anomalies_per_category=max_anomalies,
+            extract_internal_parts=extract_internal_parts,
+            seed=seed,
+        )
+        det = _build_ingest_detector(
+            resolved_mode,
+            backend=backend,
+            model_dir=model_dir,
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
+            parent_prompts=parent_prompts,
+            child_prompts=child_prompts,
+            device=device,
+        )
+        manifest = ingest_mvtec_ad(source, output, config=cfg, detector=det)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(manifest.model_dump_json(indent=2))
+
+
+@dataset_app.command("ingest-visa")
+def ingest_visa_command(
+    source: Annotated[
+        Path,
+        typer.Option("--source", help="VisA root directory (split_csv or category folders)."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Output directory for validated HFOR dataset."),
+    ],
+    categories: Annotated[
+        str | None,
+        typer.Option("--categories", help="Optional comma-separated category filter."),
+    ] = None,
+    mask_mode: Annotated[
+        str,
+        typer.Option(
+            "--mask-mode",
+            help="Hierarchy extraction mode: full_frame, foreground_otsu, or localizer.",
+        ),
+    ] = IndustrialMaskMode.FULL_FRAME.value,
+    image_size: Annotated[
+        int | None,
+        typer.Option("--image-size", min=32, max=2048, help="Optional square resize."),
+    ] = None,
+    val_fraction: Annotated[
+        float,
+        typer.Option("--val-fraction", min=0.0, max=0.79, help="Folder-mode nominal_val ratio."),
+    ] = 0.20,
+    max_golden: Annotated[
+        int | None,
+        typer.Option("--max-golden", min=1, help="Optional cap per category for golden split."),
+    ] = None,
+    max_nominal: Annotated[
+        int | None,
+        typer.Option("--max-nominal", min=1, help="Optional cap per category for nominal_val."),
+    ] = None,
+    max_anomalies: Annotated[
+        int | None,
+        typer.Option("--max-anomalies", min=1, help="Optional cap per category for anomalies."),
+    ] = None,
+    extract_internal_parts: Annotated[
+        bool,
+        typer.Option(
+            "--extract-internal-parts/--no-internal-parts",
+            help="Extract depth=1 internal parts under foreground_otsu mode.",
+        ),
+    ] = False,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic RNG seed.")] = 42,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localizer backend when --mask-mode localizer."),
+    ] = LocalizationBackend.GDINO_SAM2.value,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional NeuralFpn checkpoint path."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
+    device: Annotated[str, typer.Option("--device", help="Target device.")] = "auto",
+) -> None:
+    """Ingest VisA (CSV or folder layout) into a validated HierarchyGraph v1.0.0 dataset."""
+    try:
+        resolved_mode = IndustrialMaskMode(mask_mode)
+        cfg = IndustrialIngestConfig(
+            mask_mode=resolved_mode,
+            categories=_parse_csv_strings(categories),
+            image_size=image_size,
+            val_fraction=val_fraction,
+            max_golden_per_category=max_golden,
+            max_nominal_val_per_category=max_nominal,
+            max_anomalies_per_category=max_anomalies,
+            extract_internal_parts=extract_internal_parts,
+            seed=seed,
+        )
+        det = _build_ingest_detector(
+            resolved_mode,
+            backend=backend,
+            model_dir=model_dir,
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
+            parent_prompts=parent_prompts,
+            child_prompts=child_prompts,
+            device=device,
+        )
+        manifest = ingest_visa(source, output, config=cfg, detector=det)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(manifest.model_dump_json(indent=2))
+
+
+@dataset_app.command("ingest-folder")
+def ingest_folder_command(
+    source: Annotated[
+        Path,
+        typer.Option("--source", help="Custom inspection root directory."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Output directory for validated HFOR dataset."),
+    ],
+    object_class: Annotated[
+        str | None,
+        typer.Option("--object-class", help="Class name for flat single-class folder layout."),
+    ] = None,
+    categories: Annotated[
+        str | None,
+        typer.Option("--categories", help="Optional comma-separated category filter."),
+    ] = None,
+    mask_mode: Annotated[
+        str,
+        typer.Option(
+            "--mask-mode",
+            help="Hierarchy extraction mode: full_frame, foreground_otsu, or localizer.",
+        ),
+    ] = IndustrialMaskMode.FULL_FRAME.value,
+    image_size: Annotated[
+        int | None,
+        typer.Option("--image-size", min=32, max=2048, help="Optional square resize."),
+    ] = None,
+    val_fraction: Annotated[
+        float,
+        typer.Option("--val-fraction", min=0.0, max=0.79, help="Nominal_val holdout fraction."),
+    ] = 0.20,
+    max_golden: Annotated[
+        int | None,
+        typer.Option("--max-golden", min=1, help="Optional cap per category for golden split."),
+    ] = None,
+    max_nominal: Annotated[
+        int | None,
+        typer.Option("--max-nominal", min=1, help="Optional cap per category for nominal_val."),
+    ] = None,
+    max_anomalies: Annotated[
+        int | None,
+        typer.Option("--max-anomalies", min=1, help="Optional cap per category for anomalies."),
+    ] = None,
+    extract_internal_parts: Annotated[
+        bool,
+        typer.Option(
+            "--extract-internal-parts/--no-internal-parts",
+            help="Extract depth=1 internal parts under foreground_otsu mode.",
+        ),
+    ] = False,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic RNG seed.")] = 42,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localizer backend when --mask-mode localizer."),
+    ] = LocalizationBackend.GDINO_SAM2.value,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional NeuralFpn checkpoint path."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
+    device: Annotated[str, typer.Option("--device", help="Target device.")] = "auto",
+) -> None:
+    """Ingest a custom industrial folder (flat or multi-class) into HierarchyGraph v1.0.0."""
+    try:
+        resolved_mode = IndustrialMaskMode(mask_mode)
+        cfg = IndustrialIngestConfig(
+            mask_mode=resolved_mode,
+            categories=_parse_csv_strings(categories),
+            image_size=image_size,
+            val_fraction=val_fraction,
+            max_golden_per_category=max_golden,
+            max_nominal_val_per_category=max_nominal,
+            max_anomalies_per_category=max_anomalies,
+            extract_internal_parts=extract_internal_parts,
+            seed=seed,
+        )
+        det = _build_ingest_detector(
+            resolved_mode,
+            backend=backend,
+            model_dir=model_dir,
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
+            parent_prompts=parent_prompts,
+            child_prompts=child_prompts,
+            device=device,
+        )
+        manifest = ingest_custom_folder(
+            source,
+            output,
+            object_class=object_class,
+            config=cfg,
+            detector=det,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(manifest.model_dump_json(indent=2))
+
+
 def _resolve_detector(
     resolved_backend: LocalizationBackend,
     *,
@@ -460,6 +840,9 @@ def _resolve_detector(
     sam_weights: Path | None,
     graph: Path | None,
     device: str,
+    model_dir: Path = Path("/models"),
+    parent_prompts: tuple[str, ...] | None = None,
+    child_prompts: tuple[str, ...] | None = None,
 ) -> RegionDetector:
     if resolved_backend == LocalizationBackend.ORACLE:
         if graph is None:
@@ -470,16 +853,25 @@ def _resolve_detector(
     if resolved_backend == LocalizationBackend.NEURAL_FPN:
         return NeuralFpnDetector(config=NeuralFpnConfig(device=device, weights_path=weights))
     if resolved_backend == LocalizationBackend.GDINO_SAM2:
-        gdino_cfg = (
-            GroundingDinoSam2Config(device=device, model_dir=weights)
-            if weights is not None
-            else GroundingDinoSam2Config(device=device)
+        gdino_kwargs: dict[str, object] = {
+            "device": device,
+            "model_dir": weights if weights is not None else model_dir,
+        }
+        if parent_prompts is not None:
+            gdino_kwargs["parent_prompts"] = parent_prompts
+        if child_prompts is not None:
+            gdino_kwargs["child_prompts"] = child_prompts
+        return GroundingDinoSam2Detector(
+            config=GroundingDinoSam2Config.model_validate(gdino_kwargs)
         )
-        return GroundingDinoSam2Detector(config=gdino_cfg)
     yolo_cfg = (
         YoloSam2Config(yolo_weights=weights, sam2_weights=sam_weights, device=device)
         if weights is not None
-        else YoloSam2Config(sam2_weights=sam_weights, device=device)
+        else YoloSam2Config(
+            yolo_weights=model_dir / "yolo11n-seg.pt",
+            sam2_weights=sam_weights,
+            device=device,
+        )
     )
     return YoloSam2Detector(config=yolo_cfg)
 
@@ -515,6 +907,18 @@ def run_localize_command(
         Path | None,
         typer.Option("--sam-weights", help="Optional SAM 2 checkpoint path for yolo_sam2."),
     ] = None,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
     graph: Annotated[
         Path | None,
         typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
@@ -547,6 +951,9 @@ def run_localize_command(
             sam_weights=sam_weights,
             graph=graph,
             device=device,
+            model_dir=model_dir,
+            parent_prompts=_parse_csv_strings(parent_prompts),
+            child_prompts=_parse_csv_strings(child_prompts),
         )
 
         pipeline_cfg = LocalizationPipelineConfig(
@@ -1117,11 +1524,30 @@ def build_pipeline_command(
     ],
     backend: Annotated[
         str,
-        typer.Option("--backend", help="Localization backend: oracle or neural_fpn."),
+        typer.Option(
+            "--backend",
+            help="Localization backend: oracle, neural_fpn, gdino_sam2, or yolo_sam2.",
+        ),
     ] = LocalizationBackend.ORACLE.value,
     fpn_weights: Annotated[
         Path | None,
         typer.Option("--fpn-weights", help="Optional checkpoint path for neural_fpn."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
     ] = None,
     encoder: Annotated[
         str,
@@ -1168,7 +1594,9 @@ def build_pipeline_command(
         localized = _localize_nominal_dataset(
             dataset_dir,
             resolved_loc=resolved_loc,
-            fpn_weights=fpn_weights,
+            fpn_weights=(
+                yolo_weights if resolved_loc == LocalizationBackend.YOLO_SAM2 else fpn_weights
+            ),
             canvas_size=canvas_size,
             scales=scales,
             device=device,
@@ -1224,6 +1652,28 @@ def inspect_command(
         Path | None,
         typer.Option("--fpn-weights", help="Optional checkpoint path for localization backend."),
     ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional local YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional local SAM 2 weights path."),
+    ] = None,
+    model_dir_weights: Annotated[
+        Path,
+        typer.Option(
+            "--weights-model-dir", help="Local directory containing mounted /models weights."
+        ),
+    ] = Path("/models"),
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
     graph: Annotated[
         Path | None,
         typer.Option("--graph", help="Ground-truth HierarchyGraph JSON required for oracle."),
@@ -1252,12 +1702,16 @@ def inspect_command(
         pipeline = Pass2AnomalyPipeline.load(model_dir, device=device)
         resolved_loc = LocalizationBackend(backend)
         image_rgb = load_image_file(image, mode="rgb")
+        chosen_w = yolo_weights if resolved_loc == LocalizationBackend.YOLO_SAM2 else fpn_weights
         detector = _resolve_detector(
             resolved_loc,
-            weights=fpn_weights,
-            sam_weights=None,
+            weights=chosen_w,
+            sam_weights=sam_weights,
             graph=graph,
             device=device,
+            model_dir=model_dir_weights,
+            parent_prompts=_parse_csv_strings(parent_prompts),
+            child_prompts=_parse_csv_strings(child_prompts),
         )
         localizer = HierarchicalLocalizer(
             detector,
@@ -1377,6 +1831,25 @@ def benchmark_command(
         Path | None,
         typer.Option("--data-dir", help="Dataset directory for dataset/all benchmark modes."),
     ] = None,
+    category: Annotated[
+        str | None,
+        typer.Option("--category", help="Optional single category filter for dataset mode."),
+    ] = None,
+    parent_prompts: Annotated[
+        str | None,
+        typer.Option("--parent-prompts", help="Comma-separated GDINO parent prompts."),
+    ] = None,
+    child_prompts: Annotated[
+        str | None,
+        typer.Option("--child-prompts", help="Comma-separated GDINO child prompts."),
+    ] = None,
+    save_overlays_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--save-overlays-dir",
+            help="Optional directory to save overlay & panel PNGs during benchmark.",
+        ),
+    ] = None,
     output_dir: Annotated[
         Path | None,
         typer.Option("--output-dir", help="Optional directory to write JSON & Markdown reports."),
@@ -1428,6 +1901,10 @@ def benchmark_command(
             jepa_epochs=jepa_epochs,
             fpn_epochs=fpn_epochs,
             run_ablation=run_ablation,
+            category=category,
+            save_overlays_dir=save_overlays_dir,
+            parent_prompts=_parse_csv_strings(parent_prompts),
+            child_prompts=_parse_csv_strings(child_prompts),
             device=device,
         )
         report = run_benchmark(cfg, data_dir=data_dir)
@@ -1462,6 +1939,78 @@ def cache_dinov2_command(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(json.dumps({"model_name": model_name, "checkpoint_path": str(out_path)}, indent=2))
+
+
+@models_app.command("cache-gdino-sam2")
+def cache_gdino_sam2_command(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Target directory to store cached HF model dirs."),
+    ] = Path("/models"),
+    detector_model_id: Annotated[
+        str,
+        typer.Option("--detector-model-id", help="Hugging Face Grounding DINO model ID."),
+    ] = "IDEA-Research/grounding-dino-tiny",
+    sam_model_id: Annotated[
+        str,
+        typer.Option("--sam-model-id", help="Hugging Face SAM 2 model ID."),
+    ] = "facebook/sam2.1-hiera-tiny",
+) -> None:
+    """Download Grounding DINO + SAM 2 weights once for offline /models:ro runs."""
+    try:
+        det_dir, sam_dir = cache_gdino_sam2_weights(
+            output_dir,
+            detector_model_id=detector_model_id,
+            sam_model_id=sam_model_id,
+        )
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "detector_dir": str(det_dir),
+                "sam_dir": str(sam_dir),
+            },
+            indent=2,
+        )
+    )
+
+
+@models_app.command("cache-yolo")
+def cache_yolo_command(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Target directory to store cached YOLO weights."),
+    ] = Path("/models"),
+    yolo_model: Annotated[
+        str,
+        typer.Option("--yolo-model", help="Ultralytics YOLO weight filename."),
+    ] = "yolo11n-seg.pt",
+    sam2_model: Annotated[
+        str | None,
+        typer.Option("--sam2-model", help="Optional Ultralytics SAM 2 weight filename."),
+    ] = None,
+) -> None:
+    """Download Ultralytics YOLO (and optional SAM 2) weights for offline /models:ro runs."""
+    try:
+        yolo_path, sam_path = cache_yolo_weights(
+            output_dir,
+            yolo_model=yolo_model,
+            sam2_model=sam2_model,
+        )
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "yolo_weights": str(yolo_path),
+                "sam2_weights": str(sam_path) if sam_path is not None else None,
+            },
+            indent=2,
+        )
+    )
 
 
 @app.command("benchmark-compare")

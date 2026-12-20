@@ -7,17 +7,25 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
+from numpy.typing import NDArray
 
 from hfor import __version__
 from hfor.anomaly.pipeline import Pass2AnomalyPipeline
 from hfor.anomaly.scorer import collect_predicted_anomaly_bboxes
 from hfor.anomaly.types import ObjectFusedAnomalyResult
+from hfor.benchmark.metrics import (
+    compute_mask_dice_iou,
+    compute_pixel_aupro,
+    compute_roc_auc,
+)
 from hfor.benchmark.types import (
     BenchmarkConfig,
     BenchmarkMode,
     BenchmarkReport,
+    CategoryBenchmarkMetrics,
     ComparativeBenchmarkEntry,
     ComparativeBenchmarkReport,
     LatencyTelemetry,
@@ -39,6 +47,7 @@ from hfor.datasets import (
     get_archetype,
     iter_dataset,
     list_archetypes,
+    load_sample_defect_mask,
     make_default_anomaly_spec,
 )
 from hfor.embeddings.types import Dinov2Config, EmbeddingConfig, MultiScalePatchConfig
@@ -64,7 +73,11 @@ from hfor.localization import (
 from hfor.runtime import detect_device
 from hfor.schema.dataset import AnomalySpec
 from hfor.schema.graph import AnomalyType, BoundingBox
-from hfor.viz import render_object_overlay
+from hfor.viz import (
+    render_canonical_diagnostic_panel,
+    render_object_overlay,
+    save_overlay_rgb,
+)
 
 
 @dataclass(frozen=True)
@@ -232,6 +245,139 @@ def _localize_sample(
     return best, elapsed
 
 
+def _image_anomaly_score(rec: _EvalRecord) -> float:
+    if rec.result is None:
+        return 0.0
+    res = rec.result
+    # For root-only objects (no JEPA or structural model active), tile/patch memory peak
+    # captures localized defects better than the whole-root pooled fused weight.
+    if len(res.graph.nodes) == 1 and res.max_jepa_score == 0.0 and res.max_structural_score == 0.0:
+        return float(max(res.max_fused_score, res.max_memory_score))
+    return float(res.max_fused_score)
+
+
+def _compute_image_and_pixel_metrics(
+    records: Sequence[_EvalRecord],
+    *,
+    dataset_dir: Path | None,
+) -> tuple[float | None, float | None, float | None, float | None, float | None, int]:
+    y_true = [rec.sample.record.is_anomalous for rec in records]
+    y_score = [_image_anomaly_score(rec) for rec in records]
+    image_auroc: float | None = None
+    if any(y_true) and not all(y_true):
+        image_auroc = compute_roc_auc(y_true, y_score)
+
+    if dataset_dir is None:
+        return (image_auroc, None, None, None, None, 0)
+
+    gt_masks: list[NDArray[np.uint8]] = []
+    score_maps: list[NDArray[np.float32]] = []
+    mask_sample_count = 0
+    has_any_defect_mask = False
+
+    for rec in records:
+        loaded = load_sample_defect_mask(dataset_dir, rec.sample.record)
+        h, w = rec.sample.image.shape[:2]
+        if loaded is not None:
+            mask_sample_count += 1
+            if np.any(loaded > 0):
+                has_any_defect_mask = True
+            gt_mask = loaded
+        elif not rec.sample.record.is_anomalous:
+            gt_mask = np.zeros((h, w), dtype=np.uint8)
+        else:
+            continue
+
+        if rec.result is not None and rec.result.image_fused_map is not None:
+            s_map = np.asarray(rec.result.image_fused_map, dtype=np.float32)
+        else:
+            s_map = np.zeros((h, w), dtype=np.float32)
+        gt_masks.append(gt_mask)
+        score_maps.append(s_map)
+
+    if not has_any_defect_mask or not gt_masks:
+        return (image_auroc, None, None, None, None, mask_sample_count)
+
+    # Pixel AUROC across all evaluated frames with valid masks (downsampled cleanly for speed).
+    flat_labels_list: list[np.ndarray] = []
+    flat_scores_list: list[np.ndarray] = []
+    for gt_mask, s_map in zip(gt_masks, score_maps, strict=True):
+        m_u8 = np.asarray((gt_mask > 0).astype(np.uint8), dtype=np.uint8)
+        if s_map.shape != m_u8.shape:
+            s_resized = np.asarray(
+                cv2.resize(s_map, (m_u8.shape[1], m_u8.shape[0]), interpolation=cv2.INTER_LINEAR),
+                dtype=np.float32,
+            )
+        else:
+            s_resized = s_map
+        max_side = max(m_u8.shape[0], m_u8.shape[1])
+        if max_side > 256:
+            scale = 256.0 / float(max_side)
+            nw = max(1, round(m_u8.shape[1] * scale))
+            nh = max(1, round(m_u8.shape[0] * scale))
+            m_u8 = np.asarray(
+                cv2.resize(m_u8, (nw, nh), interpolation=cv2.INTER_NEAREST), dtype=np.uint8
+            )
+            s_resized = np.asarray(
+                cv2.resize(s_resized, (nw, nh), interpolation=cv2.INTER_LINEAR), dtype=np.float32
+            )
+        flat_labels_list.append(m_u8.reshape(-1) > 0)
+        flat_scores_list.append(s_resized.reshape(-1))
+
+    all_px_labels = np.concatenate(flat_labels_list, axis=0)
+    all_px_scores = np.concatenate(flat_scores_list, axis=0)
+    pixel_auroc: float | None = None
+    if np.any(all_px_labels) and not np.all(all_px_labels):
+        pixel_auroc = compute_roc_auc(all_px_labels, all_px_scores)
+
+    pixel_aupro = compute_pixel_aupro(gt_masks, score_maps, max_fpr=0.30)
+    mask_dice, mask_iou = compute_mask_dice_iou(gt_masks, score_maps, threshold=0.85)
+    return (image_auroc, pixel_auroc, pixel_aupro, mask_dice, mask_iou, mask_sample_count)
+
+
+def _compute_per_category_metrics(
+    records: Sequence[_EvalRecord],
+    *,
+    dataset_dir: Path | None,
+) -> tuple[CategoryBenchmarkMetrics, ...]:
+    by_cat: dict[str, list[_EvalRecord]] = {}
+    for rec in records:
+        cat = rec.sample.record.expected_graph.object_class
+        by_cat.setdefault(cat, []).append(rec)
+
+    rows: list[CategoryBenchmarkMetrics] = []
+    for cat in sorted(by_cat.keys()):
+        group = by_cat[cat]
+        nom = [r for r in group if not r.sample.record.is_anomalous]
+        anom = [r for r in group if r.sample.record.is_anomalous]
+        tp = sum(1 for r in anom if r.result is not None and r.result.is_anomalous)
+        fp = sum(1 for r in nom if r.result is not None and r.result.is_anomalous)
+        tpr = float(tp) / float(max(len(anom), 1))
+        fpr = float(fp) / float(max(len(nom), 1))
+        prec = float(tp) / float(max(tp + fp, 1)) if (tp + fp) > 0 else 1.0
+        f1 = 2.0 * prec * tpr / (prec + tpr) if (prec + tpr) > 0.0 else 0.0
+        img_auc, px_auc, px_aupro, m_dice, m_iou, _ = _compute_image_and_pixel_metrics(
+            group,
+            dataset_dir=dataset_dir,
+        )
+        rows.append(
+            CategoryBenchmarkMetrics(
+                category=cat,
+                nominal_count=len(nom),
+                anomalous_count=len(anom),
+                tpr=tpr,
+                fpr=fpr,
+                f1=f1,
+                image_auroc=img_auc,
+                pixel_auroc=px_auc,
+                pixel_aupro=px_aupro,
+                mask_dice=m_dice,
+                mask_iou=m_iou,
+            )
+        )
+    return tuple(rows)
+
+
 def _evaluate_split(
     split_name: str,
     samples: Sequence[GeneratedSample],
@@ -242,9 +388,15 @@ def _evaluate_split(
     loc_cfg: LocalizationPipelineConfig,
     render_overlays: bool,
     device: str,
+    dataset_dir: Path | None = None,
+    save_overlays_dir: Path | None = None,
+    include_per_category: bool = False,
 ) -> tuple[SplitBenchmarkResult, list[_EvalRecord]]:
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(torch.device(device))
+
+    if save_overlays_dir is not None:
+        save_overlays_dir.mkdir(parents=True, exist_ok=True)
 
     records: list[_EvalRecord] = []
     for sample in samples:
@@ -259,9 +411,14 @@ def _evaluate_split(
             continue
         res = pipeline.inspect_localized(loc)
         overlay_ms = 0.0
-        if render_overlays:
+        if render_overlays or save_overlays_dir is not None:
             t_ov = time.perf_counter()
-            _ = render_object_overlay(sample.image, res, parent_mask=loc.parent_mask)
+            overlay_rgb = render_object_overlay(sample.image, res, parent_mask=loc.parent_mask)
+            if save_overlays_dir is not None:
+                sid = sample.record.sample_id
+                save_overlay_rgb(overlay_rgb, save_overlays_dir / f"{sid}_overlay.png")
+                panel_rgb = render_canonical_diagnostic_panel(loc, res)
+                save_overlay_rgb(panel_rgb, save_overlays_dir / f"{sid}_panel.png")
             overlay_ms = (time.perf_counter() - t_ov) * 1000.0
         records.append(_EvalRecord(sample=sample, result=res, loc_ms=loc_ms, overlay_ms=overlay_ms))
 
@@ -395,6 +552,16 @@ def _evaluate_split(
         peak_vram_mb=peak_vram,
     )
 
+    img_auc, px_auc, px_aupro, m_dice, m_iou, mask_cnt = _compute_image_and_pixel_metrics(
+        records,
+        dataset_dir=dataset_dir,
+    )
+    per_cat = (
+        _compute_per_category_metrics(records, dataset_dir=dataset_dir)
+        if include_per_category
+        else ()
+    )
+
     return (
         SplitBenchmarkResult(
             split_name=split_name,
@@ -408,6 +575,13 @@ def _evaluate_split(
             nominal_slot_recall=nominal_slot_recall,
             per_anomaly=tuple(per_anomaly),
             latency=latency,
+            image_auroc=img_auc,
+            pixel_auroc=px_auc,
+            pixel_aupro=px_aupro,
+            mask_dice=m_dice,
+            mask_iou=m_iou,
+            mask_sample_count=mask_cnt,
+            per_category=per_cat,
         ),
         records,
     )
@@ -647,25 +821,35 @@ def run_benchmark(
     device_info = detect_device(prefer_cuda=cfg.device != "cpu")
     resolved_device = device_info.selected_device if cfg.device == "auto" else cfg.device
 
-    train_render = RenderConfig.nominal_textured(image_size=cfg.image_size)
-    train_samples = _generate_nominal_split(
-        per_archetype=cfg.train_per_archetype,
-        seed_base=cfg.train_seed,
-        render_config=train_render,
-        prefix="bench_train",
-    )
-    val_samples = _generate_nominal_split(
-        per_archetype=cfg.val_per_archetype,
-        seed_base=cfg.train_seed + 500,
-        render_config=train_render,
-        prefix="bench_val",
-    )
-
     loc_cfg = LocalizationPipelineConfig(
         backend=cfg.backend,
         canonicalize=CanonicalizeConfig(canvas_size=cfg.canvas_size),
         tiling=TilingConfig(scales=cfg.tile_scales),
     )
+    emb_cfg = _build_embedding_config(cfg, resolved_device)
+
+    dataset_only = (
+        cfg.mode == BenchmarkMode.DATASET
+        and data_dir is not None
+        and (data_dir / "manifest.json").is_file()
+    )
+
+    train_samples: list[GeneratedSample] = []
+    val_samples: list[GeneratedSample] = []
+    if not dataset_only:
+        train_render = RenderConfig.nominal_textured(image_size=cfg.image_size)
+        train_samples = _generate_nominal_split(
+            per_archetype=cfg.train_per_archetype,
+            seed_base=cfg.train_seed,
+            render_config=train_render,
+            prefix="bench_train",
+        )
+        val_samples = _generate_nominal_split(
+            per_archetype=cfg.val_per_archetype,
+            seed_base=cfg.train_seed + 500,
+            render_config=train_render,
+            prefix="bench_val",
+        )
 
     t_fit_start = time.perf_counter()
     shared_detector: RegionDetector | None = detector
@@ -677,6 +861,28 @@ def run_benchmark(
                         weights_path=cfg.fpn_weights,
                         device=resolved_device,
                     )
+                )
+            elif dataset_only and data_dir is not None:
+                ds_fit_source = [
+                    s
+                    for s in iter_dataset(data_dir, assembly_type=cfg.category, mode="rgb")
+                    if s.record.split == "golden"
+                ]
+                fpn_model, _ = train_neural_localizer(
+                    ds_fit_source,
+                    config=NeuralFpnTrainConfig(
+                        epochs=cfg.fpn_epochs,
+                        input_size=min(cfg.image_size, 256),
+                        seed=cfg.train_seed,
+                        device=resolved_device,
+                    ),
+                )
+                shared_detector = NeuralFpnDetector(
+                    model=fpn_model,
+                    config=NeuralFpnConfig(
+                        input_size=min(cfg.image_size, 256),
+                        device=resolved_device,
+                    ),
                 )
             else:
                 fpn_model, _ = train_neural_localizer(
@@ -696,12 +902,17 @@ def run_benchmark(
                     ),
                 )
         elif cfg.backend == LocalizationBackend.GDINO_SAM2:
+            gdino_cfg_kwargs: dict[str, object] = {
+                "model_dir": cfg.model_dir,
+                "local_files_only": cfg.dinov2_local_files_only,
+                "device": resolved_device,
+            }
+            if cfg.parent_prompts is not None:
+                gdino_cfg_kwargs["parent_prompts"] = cfg.parent_prompts
+            if cfg.child_prompts is not None:
+                gdino_cfg_kwargs["child_prompts"] = cfg.child_prompts
             shared_detector = GroundingDinoSam2Detector(
-                config=GroundingDinoSam2Config(
-                    model_dir=cfg.model_dir,
-                    local_files_only=cfg.dinov2_local_files_only,
-                    device=resolved_device,
-                )
+                config=GroundingDinoSam2Config.model_validate(gdino_cfg_kwargs)
             )
         elif cfg.backend == LocalizationBackend.YOLO_SAM2:
             shared_detector = YoloSam2Detector(
@@ -716,44 +927,47 @@ def run_benchmark(
             msg = f"Unsupported benchmark backend: {cfg.backend.value!r}."
             raise ValueError(msg)
 
-    train_localized: list[LocalizedObjectResult] = []
-    for sample in train_samples:
-        loc, _ = _localize_sample(
-            sample,
-            backend=cfg.backend,
-            shared_detector=shared_detector,
-            pipeline_cfg=loc_cfg,
-        )
-        if loc is not None:
-            train_localized.append(loc)
+    pipeline: Pass2AnomalyPipeline | None = None
+    fit_time_ms = 0.0
+    if not dataset_only:
+        train_localized: list[LocalizedObjectResult] = []
+        for sample in train_samples:
+            loc, _ = _localize_sample(
+                sample,
+                backend=cfg.backend,
+                shared_detector=shared_detector,
+                pipeline_cfg=loc_cfg,
+            )
+            if loc is not None:
+                train_localized.append(loc)
 
-    val_localized: list[LocalizedObjectResult] = []
-    for sample in val_samples:
-        loc, _ = _localize_sample(
-            sample,
-            backend=cfg.backend,
-            shared_detector=shared_detector,
-            pipeline_cfg=loc_cfg,
-        )
-        if loc is not None:
-            val_localized.append(loc)
+        val_localized: list[LocalizedObjectResult] = []
+        for sample in val_samples:
+            loc, _ = _localize_sample(
+                sample,
+                backend=cfg.backend,
+                shared_detector=shared_detector,
+                pipeline_cfg=loc_cfg,
+            )
+            if loc is not None:
+                val_localized.append(loc)
 
-    emb_cfg = _build_embedding_config(cfg, resolved_device)
-    pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
-        train_localized,
-        val_localized=val_localized if val_localized else None,
-        embedding_config=emb_cfg,
-        jepa_train_config=JepaTrainConfig(
-            epochs=cfg.jepa_epochs,
-            seed=cfg.train_seed,
-            device=resolved_device,
-        ),
-    )
-    fit_time_ms = (time.perf_counter() - t_fit_start) * 1000.0
+        pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
+            train_localized,
+            val_localized=val_localized if val_localized else None,
+            embedding_config=emb_cfg,
+            jepa_train_config=JepaTrainConfig(
+                epochs=cfg.jepa_epochs,
+                seed=cfg.train_seed,
+                device=resolved_device,
+            ),
+        )
+        fit_time_ms = (time.perf_counter() - t_fit_start) * 1000.0
 
     synthetic_res: SplitBenchmarkResult | None = None
     ablation_rows: tuple[ModalityAblationRow, ...] = ()
     if cfg.mode in (BenchmarkMode.SYNTHETIC, BenchmarkMode.ALL):
+        assert pipeline is not None
         synth_samples = _generate_eval_samples(
             nominal_per_archetype=cfg.eval_nominal_per_archetype,
             anomalies_per_type=cfg.anomalies_per_type,
@@ -770,6 +984,9 @@ def run_benchmark(
             loc_cfg=loc_cfg,
             render_overlays=cfg.render_overlays,
             device=resolved_device,
+            save_overlays_dir=(
+                cfg.save_overlays_dir / "synthetic" if cfg.save_overlays_dir is not None else None
+            ),
         )
         if cfg.run_ablation:
             ablation_rows = _compute_modality_ablation(
@@ -868,6 +1085,7 @@ def run_benchmark(
 
     multi_res: MultiObjectBenchmarkResult | None = None
     if cfg.mode in (BenchmarkMode.MULTI_OBJECT, BenchmarkMode.ALL):
+        assert pipeline is not None
         multi_res = _evaluate_multi_object(
             pipeline=pipeline,
             backend=cfg.backend,
@@ -883,12 +1101,23 @@ def run_benchmark(
         and data_dir is not None
         and (data_dir / "manifest.json").is_file()
     ):
-        ds_samples = list(iter_dataset(data_dir, mode="rgb"))
+        ds_samples = list(iter_dataset(data_dir, assembly_type=cfg.category, mode="rgb"))
         if ds_samples:
-            # Fit on dataset nominal samples if dataset uses different colorways/resolutions
-            ds_nom_locs: list[LocalizedObjectResult] = []
-            for s in ds_samples:
-                if not s.record.is_anomalous:
+            # Strict leak-free split: fit on golden only, evaluate on held-out nominal_val + test.
+            golden_samples = [s for s in ds_samples if s.record.split == "golden"]
+            held_out_samples = [s for s in ds_samples if s.record.split != "golden"]
+            fit_source = (
+                golden_samples
+                if golden_samples
+                else [s for s in ds_samples if not s.record.is_anomalous]
+            )
+            eval_source = held_out_samples if held_out_samples else ds_samples
+
+            eval_pipeline = pipeline
+            if fit_source and (dataset_only or eval_pipeline is None):
+                t_ds_fit = time.perf_counter()
+                ds_fit_locs: list[LocalizedObjectResult] = []
+                for s in fit_source:
                     loc, _ = _localize_sample(
                         s,
                         backend=cfg.backend,
@@ -896,28 +1125,62 @@ def run_benchmark(
                         pipeline_cfg=loc_cfg,
                     )
                     if loc is not None:
-                        ds_nom_locs.append(loc)
-            eval_pipeline = pipeline
-            if ds_nom_locs and cfg.mode == BenchmarkMode.DATASET:
-                eval_pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
-                    ds_nom_locs,
-                    embedding_config=emb_cfg,
-                    jepa_train_config=JepaTrainConfig(
-                        epochs=cfg.jepa_epochs,
-                        seed=cfg.train_seed,
-                        device=resolved_device,
+                        ds_fit_locs.append(loc)
+                if ds_fit_locs:
+                    eval_pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
+                        ds_fit_locs,
+                        embedding_config=emb_cfg,
+                        jepa_train_config=JepaTrainConfig(
+                            epochs=cfg.jepa_epochs,
+                            seed=cfg.train_seed,
+                            device=resolved_device,
+                        ),
+                    )
+                    fit_time_ms = (time.perf_counter() - t_ds_fit) * 1000.0
+            elif fit_source and cfg.mode == BenchmarkMode.ALL:
+                # Re-fit leak-free on dataset golden split so dataset metrics match dataset domain.
+                ds_fit_locs_all: list[LocalizedObjectResult] = []
+                for s in fit_source:
+                    loc, _ = _localize_sample(
+                        s,
+                        backend=cfg.backend,
+                        shared_detector=shared_detector,
+                        pipeline_cfg=loc_cfg,
+                    )
+                    if loc is not None:
+                        ds_fit_locs_all.append(loc)
+                if ds_fit_locs_all:
+                    eval_pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
+                        ds_fit_locs_all,
+                        embedding_config=emb_cfg,
+                        jepa_train_config=JepaTrainConfig(
+                            epochs=cfg.jepa_epochs,
+                            seed=cfg.train_seed,
+                            device=resolved_device,
+                        ),
+                    )
+
+            if eval_pipeline is not None:
+                split_label = f"dataset:{data_dir.name or 'data'}"
+                if cfg.category:
+                    split_label = f"{split_label}:{cfg.category}"
+                dataset_res, _ = _evaluate_split(
+                    split_label,
+                    eval_source,
+                    pipeline=eval_pipeline,
+                    backend=cfg.backend,
+                    shared_detector=shared_detector,
+                    loc_cfg=loc_cfg,
+                    render_overlays=cfg.render_overlays,
+                    device=resolved_device,
+                    dataset_dir=data_dir,
+                    save_overlays_dir=(
+                        cfg.save_overlays_dir / "dataset"
+                        if cfg.save_overlays_dir is not None and cfg.mode != BenchmarkMode.DATASET
+                        else cfg.save_overlays_dir
                     ),
+                    include_per_category=True,
                 )
-            dataset_res, _ = _evaluate_split(
-                f"dataset:{data_dir.name or 'data'}",
-                ds_samples,
-                pipeline=eval_pipeline,
-                backend=cfg.backend,
-                shared_detector=shared_detector,
-                loc_cfg=loc_cfg,
-                render_overlays=cfg.render_overlays,
-                device=resolved_device,
-            )
 
     return BenchmarkReport(
         package_version=__version__,
@@ -970,6 +1233,21 @@ def format_benchmark_markdown(report: BenchmarkReport) -> str:
                     f"| Mean Total Latency | "
                     f"`{split.latency.mean_total_ms:.2f} ms` (`{split.latency.fps:.1f} FPS`) |"
                 ),
+            ]
+        )
+        if split.image_auroc is not None:
+            lines.append(f"| Image AUROC | `{split.image_auroc:.4f}` |")
+        if split.pixel_auroc is not None:
+            lines.append(f"| Pixel AUROC | `{split.pixel_auroc:.4f}` |")
+        if split.pixel_aupro is not None:
+            lines.append(f"| Pixel AUPRO (`@FPR<=0.30`) | `{split.pixel_aupro:.4f}` |")
+        if split.mask_dice is not None and split.mask_iou is not None:
+            lines.append(
+                f"| Mask Dice / IoU (`n={split.mask_sample_count}`) | "
+                f"`{split.mask_dice:.4f}` / `{split.mask_iou:.4f}` |"
+            )
+        lines.extend(
+            [
                 "",
                 (
                     "| Anomaly Type | N | Detection | Exact Type | "
@@ -987,6 +1265,27 @@ def format_benchmark_markdown(report: BenchmarkReport) -> str:
                 f"`{row.center_hit_rate * 100.0:.1f}%` | "
                 f"`{row.mean_iou:.3f}` |"
             )
+        if split.per_category:
+            lines.extend(
+                [
+                    "",
+                    "| Category | Nom / Anom | TPR | FPR | F1 | Img AUROC | "
+                    "Px AUROC | Px AUPRO | Dice | IoU |",
+                    "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for cat in split.per_category:
+                img_s = f"`{cat.image_auroc:.4f}`" if cat.image_auroc is not None else "—"
+                px_s = f"`{cat.pixel_auroc:.4f}`" if cat.pixel_auroc is not None else "—"
+                pro_s = f"`{cat.pixel_aupro:.4f}`" if cat.pixel_aupro is not None else "—"
+                dice_s = f"`{cat.mask_dice:.4f}`" if cat.mask_dice is not None else "—"
+                iou_s = f"`{cat.mask_iou:.4f}`" if cat.mask_iou is not None else "—"
+                lines.append(
+                    f"| `{cat.category}` | {cat.nominal_count} / {cat.anomalous_count} | "
+                    f"`{cat.tpr * 100.0:.1f}%` | `{cat.fpr * 100.0:.1f}%` | "
+                    f"`{cat.f1 * 100.0:.1f}%` | {img_s} | {px_s} | {pro_s} | "
+                    f"{dice_s} | {iou_s} |"
+                )
         lines.append("")
 
     if report.modality_ablation:
@@ -1188,6 +1487,40 @@ def format_comparative_markdown(report: ComparativeBenchmarkReport) -> str:
                 f"| `{entry.label}` | `{mo.count_accuracy * 100.0:.1f}%` | "
                 f"`{mo.class_accuracy * 100.0:.1f}%` | `{mo.anomaly_accuracy * 100.0:.1f}%` | "
                 f"`{mo.mean_scene_ms:.1f}` | `{mo.mean_object_ms:.1f}` |"
+            )
+
+    has_dataset = any(e.report.dataset is not None for e in report.entries)
+    if has_dataset:
+        lines.extend(
+            [
+                "",
+                "## `dataset` Comparison",
+                "",
+                (
+                    "| Config | TPR | FPR | F1 | Img AUROC | Px AUROC | Px AUPRO | "
+                    "Dice | IoU | Mean ms | Peak VRAM |"
+                ),
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for entry in report.entries:
+            ds = entry.report.dataset
+            if ds is None:
+                continue
+            img_s = f"`{ds.image_auroc:.4f}`" if ds.image_auroc is not None else "—"
+            px_s = f"`{ds.pixel_auroc:.4f}`" if ds.pixel_auroc is not None else "—"
+            pro_s = f"`{ds.pixel_aupro:.4f}`" if ds.pixel_aupro is not None else "—"
+            dice_s = f"`{ds.mask_dice:.4f}`" if ds.mask_dice is not None else "—"
+            iou_s = f"`{ds.mask_iou:.4f}`" if ds.mask_iou is not None else "—"
+            vram = (
+                f"`{ds.latency.peak_vram_mb:.1f} MB`"
+                if ds.latency.peak_vram_mb is not None
+                else "—"
+            )
+            lines.append(
+                f"| `{entry.label}` | `{ds.tpr * 100.0:.1f}%` | `{ds.fpr * 100.0:.1f}%` | "
+                f"`{ds.f1 * 100.0:.1f}%` | {img_s} | {px_s} | {pro_s} | "
+                f"{dice_s} | {iou_s} | `{ds.latency.mean_total_ms:.1f}` | {vram} |"
             )
 
     lines.append("")

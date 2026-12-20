@@ -36,6 +36,7 @@ class DatasetSummary(BaseModel):
     anomaly_type_counts: dict[str, int]
     verified_samples: int = Field(ge=0)
     image_shapes: tuple[tuple[int, ...], ...]
+    mask_count: int = Field(default=0, ge=0)
 
 
 def _validate_color_mode(mode: ImageColorMode) -> None:
@@ -161,6 +162,31 @@ def render_node_masks(graph: HierarchyGraph) -> dict[str, NDArray[np.uint8]]:
     return masks
 
 
+def load_sample_defect_mask(
+    dataset_dir: Path,
+    record: SampleRecord,
+) -> NDArray[np.uint8] | None:
+    """Load and validate an optional binary pixel defect mask referenced by ``record``.
+
+    Industrial adapters store optional ``(H, W)`` uint8 ``0``/``255`` defect masks under
+    ``masks/<sample_id>.png`` and link them via ``expected_graph.metadata["gt_mask_relpath"]``
+    to preserve 100% wire compatibility with frozen ``HierarchyGraph`` v1.0.0.
+    """
+    rel = record.expected_graph.metadata.get("gt_mask_relpath")
+    if rel is None or not isinstance(rel, str) or not rel.strip():
+        return None
+    mask_path = dataset_dir / rel
+    raw = load_image_file(mask_path, mode="grayscale")
+    expected_hw = (record.expected_graph.image_height, record.expected_graph.image_width)
+    if raw.shape != expected_hw:
+        msg = (
+            f"Defect mask shape {raw.shape} for sample '{record.sample_id}' at '{mask_path}' "
+            f"does not match expected_graph dimensions {expected_hw}."
+        )
+        raise ValueError(msg)
+    return (raw > 0).astype(np.uint8) * 255
+
+
 def summarize_dataset(
     dataset_dir: Path,
     *,
@@ -179,6 +205,7 @@ def summarize_dataset(
             raw_anomaly_counts[atype.value] = raw_anomaly_counts.get(atype.value, 0) + 1
 
     verified_samples = 0
+    mask_count = 0
     unique_shapes: set[tuple[int, ...]] = set()
     if verify_files:
         for entry in manifest.samples:
@@ -206,6 +233,10 @@ def summarize_dataset(
                 )
                 raise ValueError(msg)
 
+            defect_mask = load_sample_defect_mask(dataset_dir, record)
+            if defect_mask is not None:
+                mask_count += 1
+
             unique_shapes.add(tuple(int(dim) for dim in image.shape))
             verified_samples += 1
 
@@ -222,4 +253,5 @@ def summarize_dataset(
         anomaly_type_counts={k: raw_anomaly_counts[k] for k in sorted(raw_anomaly_counts)},
         verified_samples=verified_samples,
         image_shapes=tuple(sorted(unique_shapes)),
+        mask_count=mask_count,
     )

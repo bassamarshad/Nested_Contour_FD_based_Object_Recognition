@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from hfor.benchmark.metrics import (
+    compute_mask_dice_iou,
+    compute_pixel_aupro,
+    compute_roc_auc,
+)
 from hfor.benchmark.runner import (
     format_benchmark_markdown,
     format_comparative_markdown,
@@ -14,6 +19,7 @@ from hfor.benchmark.types import (
     BenchmarkConfig,
     BenchmarkMode,
     BenchmarkReport,
+    CategoryBenchmarkMetrics,
     ComparativeBenchmarkEntry,
     ComparativeBenchmarkReport,
     LatencyTelemetry,
@@ -28,6 +34,7 @@ __all__ = [
     "BenchmarkConfig",
     "BenchmarkMode",
     "BenchmarkReport",
+    "CategoryBenchmarkMetrics",
     "ComparativeBenchmarkEntry",
     "ComparativeBenchmarkReport",
     "LatencyTelemetry",
@@ -36,6 +43,9 @@ __all__ = [
     "Pass1BaselineReference",
     "PerAnomalyMetrics",
     "SplitBenchmarkResult",
+    "compute_mask_dice_iou",
+    "compute_pixel_aupro",
+    "compute_roc_auc",
     "format_benchmark_markdown",
     "format_comparative_markdown",
     "run_benchmark",

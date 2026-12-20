@@ -296,3 +296,78 @@ def test_jepa_cuda_training_and_scoring_parity(tmp_path: Path) -> None:
     runner_cpu = JepaPredictorRunner.load(save_dir, device="cpu")
     _, res_cpu = runner_cpu.score_object(mismatch_loc, extractor)
     assert res_gpu.max_jepa_score == pytest.approx(res_cpu.max_jepa_score, rel=1e-4, abs=1e-4)
+
+
+def test_jepa_allow_empty_targets_noop_roundtrip(tmp_path: Path) -> None:
+    from hfor.localization.hierarchy import (
+        ResolvedTree,
+        ResolvedTreeNode,
+        build_hierarchy_graph,
+        mask_to_contour_and_pose,
+    )
+    from hfor.localization.types import DetectedRegion, LocalizationBackend
+
+    emb_cfg, extractor = _make_extractor(dim=192)
+    sample = generate_sample(
+        AssemblyType.OCTAGONAL_SIGN,
+        seed=701,
+        render_config=RenderConfig.nominal_textured(image_size=256),
+    )
+    mask = np.zeros((256, 256), dtype=np.uint8)
+    mask[8:248, 8:248] = 255
+    pts, bbox, pose, area = mask_to_contour_and_pose(mask, min_area=16.0)
+    root_region = DetectedRegion(
+        region_id="root",
+        class_label="tile",
+        role="parent",
+        confidence=1.0,
+        bbox=bbox,
+        mask=mask,
+        contour_points=pts,
+        pose=pose,
+        slot_hint="node_root",
+    )
+    root_graph, _ = build_hierarchy_graph(
+        ResolvedTree(
+            nodes=(ResolvedTreeNode(region=root_region, area=area, parent_index=None, depth=0),)
+        ),
+        graph_id="root_only_graph",
+        source_image_id="root_only_img",
+        image_width=256,
+        image_height=256,
+        backend=LocalizationBackend.ORACLE,
+    )
+    loc = HierarchicalLocalizer(
+        OracleMaskDetector.from_graph(root_graph),
+        config=LocalizationPipelineConfig(
+            backend=LocalizationBackend.ORACLE,
+            canonicalize=CanonicalizeConfig(canvas_size=128),
+            tiling=TilingConfig(scales=(32, 64)),
+        ),
+    ).localize_single(sample.image, source_image_id="root_only_img")
+    bundle = extractor.extract_object(loc)
+
+    # Default allow_empty_targets=False still raises ValueError
+    with pytest.raises(ValueError, match="zero non-root child nodes"):
+        train_jepa_predictor(
+            [bundle],
+            train_config=JepaTrainConfig(epochs=5, device="cpu"),
+            embedding_config=emb_cfg,
+        )
+
+    # allow_empty_targets=True returns a persistable no-op runner
+    noop_runner, metrics = train_jepa_predictor(
+        [bundle],
+        train_config=JepaTrainConfig(epochs=5, allow_empty_targets=True, device="cpu"),
+        embedding_config=emb_cfg,
+    )
+    assert metrics.epochs == 0
+    assert metrics.target_count == 0
+    assert noop_runner.manifest.calibrations == {}
+
+    save_dir = tmp_path / "noop_jepa"
+    noop_runner.save(save_dir)
+    loaded = JepaPredictorRunner.load(save_dir, device="cpu")
+    score_res = loaded.score_bundle(bundle)
+    assert score_res.max_jepa_score == 0.0
+    assert not score_res.is_anomalous

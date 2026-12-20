@@ -54,6 +54,10 @@ class BenchmarkConfig(BaseModel):
     fpn_epochs: int = Field(default=32, ge=1, le=200)
     run_ablation: bool = True
     render_overlays: bool = False
+    category: str | None = None
+    save_overlays_dir: Path | None = None
+    parent_prompts: tuple[str, ...] | None = None
+    child_prompts: tuple[str, ...] | None = None
     device: str = Field(default="auto", min_length=1)
 
 
@@ -88,6 +92,24 @@ class LatencyTelemetry(BaseModel):
     peak_vram_mb: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 
+class CategoryBenchmarkMetrics(BaseModel):
+    """Per-category industrial benchmark summary metrics."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: str = Field(min_length=1)
+    nominal_count: int = Field(ge=0)
+    anomalous_count: int = Field(ge=0)
+    tpr: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    fpr: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    f1: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    image_auroc: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    pixel_auroc: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    pixel_aupro: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mask_dice: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mask_iou: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
 class SplitBenchmarkResult(BaseModel):
     """Aggregated binary/multi-class anomaly detection and localization metrics."""
 
@@ -104,6 +126,13 @@ class SplitBenchmarkResult(BaseModel):
     nominal_slot_recall: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     per_anomaly: tuple[PerAnomalyMetrics, ...]
     latency: LatencyTelemetry
+    image_auroc: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    pixel_auroc: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    pixel_aupro: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mask_dice: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mask_iou: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mask_sample_count: int = Field(default=0, ge=0)
+    per_category: tuple[CategoryBenchmarkMetrics, ...] = ()
 
 
 class MultiObjectBenchmarkResult(BaseModel):

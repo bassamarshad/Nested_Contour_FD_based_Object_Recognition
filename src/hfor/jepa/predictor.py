@@ -1001,11 +1001,49 @@ def train_jepa_predictor(
         torch.cuda.reset_peak_memory_stats(resolved_device)
 
     all_examples = [ex for b in train_bundles for ex in _bundle_to_examples(b)]
-    if not all_examples:
-        msg = "Training bundles contain zero non-root child nodes for JEPA target prediction."
-        raise ValueError(msg)
-
     archetype_vocab = tuple(sorted({b.object_class for b in train_bundles}))
+    if not all_examples:
+        if not t_cfg.allow_empty_targets:
+            msg = "Training bundles contain zero non-root child nodes for JEPA target prediction."
+            raise ValueError(msg)
+        noop_model = HierarchicalJepaPredictor(
+            j_cfg,
+            num_archetypes=len(archetype_vocab),
+        ).to(resolved_device)
+        noop_model.eval()
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        peak_vram_mb: float | None = None
+        if resolved_device.type == "cuda":
+            peak_vram_mb = float(torch.cuda.max_memory_allocated(resolved_device)) / (
+                1024.0 * 1024.0
+            )
+        noop_metrics = JepaTrainMetrics(
+            epochs=0,
+            train_samples=len(train_bundles),
+            val_samples=len(val_bundles) if val_bundles else 0,
+            target_count=0,
+            final_train_loss=0.0,
+            final_val_loss=0.0,
+            mean_val_l2_residual=0.0,
+            mean_val_cosine_distance=0.0,
+            device=str(resolved_device),
+            train_time_ms=float(elapsed_ms),
+            peak_vram_mb=peak_vram_mb,
+        )
+        noop_manifest = JepaManifest(
+            schema_version=SCHEMA_VERSION,
+            dim=dim,
+            model_name=first.model_name,
+            layer=first.layer,
+            archetype_vocab=archetype_vocab,
+            jepa_config=j_cfg.model_copy(update={"device": str(resolved_device)}),
+            train_config=t_cfg.model_copy(update={"device": str(resolved_device)}),
+            embedding_config=embedding_config,
+            calibrations={},
+            train_metrics=noop_metrics,
+        )
+        return JepaPredictorRunner(noop_model, noop_manifest, device=resolved_device), noop_metrics
+
     arch_to_idx = {name: idx for idx, name in enumerate(archetype_vocab)}
 
     bundles_by_cls: dict[str, list[ObjectEmbeddingBundle]] = {}
@@ -1206,7 +1244,7 @@ def train_jepa_predictor(
                 )
 
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-    peak_vram_mb: float | None = None
+    peak_vram_mb = None
     if resolved_device.type == "cuda":
         peak_vram_mb = float(torch.cuda.max_memory_allocated(resolved_device)) / (1024.0 * 1024.0)
 

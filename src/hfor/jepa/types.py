@@ -69,6 +69,7 @@ class JepaTrainConfig(BaseModel):
     threshold_margin: float = Field(default=1.35, gt=0.0, le=10.0, allow_inf_nan=False)
     min_calibration_scale: float = Field(default=0.035, gt=0.0, le=1.0, allow_inf_nan=False)
     geometry_tolerance: float = Field(default=0.45, gt=0.0, le=5.0, allow_inf_nan=False)
+    allow_empty_targets: bool = False
     seed: int = 42
     device: str = Field(default="auto", min_length=1)
 
@@ -78,10 +79,10 @@ class JepaTrainMetrics(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    epochs: int = Field(ge=1)
+    epochs: int = Field(ge=0)
     train_samples: int = Field(ge=1)
     val_samples: int = Field(ge=0)
-    target_count: int = Field(ge=1)
+    target_count: int = Field(ge=0)
     final_train_loss: float = Field(ge=0.0, allow_inf_nan=False)
     final_val_loss: float = Field(ge=0.0, allow_inf_nan=False)
     mean_val_l2_residual: float = Field(ge=0.0, allow_inf_nan=False)

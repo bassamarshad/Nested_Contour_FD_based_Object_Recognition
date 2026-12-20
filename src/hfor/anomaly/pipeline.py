@@ -112,11 +112,20 @@ class Pass2AnomalyPipeline:
             tile_scales=tile_scales,
         )
 
+        has_child_nodes = any(len(b.node_embeddings) > 1 for b in train_bundles)
+        effective_jepa_train_cfg = (
+            jepa_train_config if jepa_train_config is not None else JepaTrainConfig()
+        )
+        if not has_child_nodes and not effective_jepa_train_cfg.allow_empty_targets:
+            effective_jepa_train_cfg = effective_jepa_train_cfg.model_copy(
+                update={"allow_empty_targets": True}
+            )
+
         jepa_runner, jepa_metrics = train_jepa_predictor(
             train_bundles,
             val_bundles=val_bundles,
             jepa_config=jepa_config,
-            train_config=jepa_train_config,
+            train_config=effective_jepa_train_cfg,
             embedding_config=emb_cfg,
         )
 

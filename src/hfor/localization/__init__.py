@@ -19,6 +19,7 @@ from hfor.localization.gdino_sam2 import (
     BoxProposal,
     GroundingDinoSam2Config,
     GroundingDinoSam2Detector,
+    cache_gdino_sam2_weights,
 )
 from hfor.localization.hierarchy import (
     ResolvedTree,
@@ -71,6 +72,7 @@ from hfor.localization.yolo_sam2 import (
     YoloRawDetection,
     YoloSam2Config,
     YoloSam2Detector,
+    cache_yolo_weights,
 )
 
 __all__ = [
@@ -109,6 +111,8 @@ __all__ = [
     "build_hierarchy_graph",
     "build_localizer",
     "build_training_targets",
+    "cache_gdino_sam2_weights",
+    "cache_yolo_weights",
     "canonicalize_parent",
     "compute_canonical_transform",
     "compute_mask_containment",

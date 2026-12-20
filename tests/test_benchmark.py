@@ -327,3 +327,45 @@ def test_comparative_benchmark_dinov2_and_stub_detector(tmp_path: Path) -> None:
     )
     assert stub_report.synthetic is not None
     assert stub_report.synthetic.nominal_count == 3
+
+
+def test_pure_numpy_auroc_aupro_and_dice_iou() -> None:
+    import numpy as np
+    import pytest
+
+    from hfor.benchmark import compute_mask_dice_iou, compute_pixel_aupro, compute_roc_auc
+
+    # Perfect separation, inverted, and tied cases
+    assert compute_roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]) == pytest.approx(1.0)
+    assert compute_roc_auc([0, 0, 1, 1], [0.9, 0.8, 0.2, 0.1]) == pytest.approx(0.0)
+    assert compute_roc_auc([0, 0, 1, 1], [0.5, 0.5, 0.5, 0.5]) == pytest.approx(0.5)
+    # Analytical check with ties: pos=[0.6, 0.4], neg=[0.6, 0.2] -> (0.5+1+0+1)/4 = 0.625
+    assert compute_roc_auc([1, 0, 1, 0], [0.6, 0.6, 0.4, 0.2]) == pytest.approx(0.625)
+
+    with pytest.raises(ValueError, match="both positive and negative"):
+        compute_roc_auc([1, 1, 1], [0.2, 0.5, 0.8])
+
+    # Pixel AUPRO: perfect localization = 1.0, inverted map = 0.0, tied disjoint matches exact area
+    gt = np.zeros((64, 64), dtype=np.uint8)
+    gt[10:22, 10:22] = 255
+    gt[40:50, 40:50] = 255
+    perfect_map = (gt > 0).astype(np.float32) * 2.0
+    inverted_map = (gt == 0).astype(np.float32) * 2.0
+    disjoint_map = np.zeros((64, 64), dtype=np.float32)
+    disjoint_map[0:10, 40:60] = 2.0
+
+    assert compute_pixel_aupro([gt], [perfect_map], max_fpr=0.30) == pytest.approx(1.0, abs=0.02)
+    assert compute_pixel_aupro([gt], [inverted_map], max_fpr=0.30) == pytest.approx(0.0, abs=0.02)
+    # 200 false-pos pixels above 0 (fpr0 = 200/3852); remaining bg tied with gt at 0.
+    fpr0 = 200.0 / float(np.count_nonzero(gt == 0))
+    expected_disjoint = 0.5 * ((0.30 - fpr0) ** 2) / (1.0 - fpr0) / 0.30
+    assert compute_pixel_aupro([gt], [disjoint_map], max_fpr=0.30) == pytest.approx(
+        expected_disjoint, abs=1e-4
+    )
+
+    dice_p, iou_p = compute_mask_dice_iou([gt], [perfect_map], threshold=1.0)
+    assert dice_p == pytest.approx(1.0)
+    assert iou_p == pytest.approx(1.0)
+    dice_d, iou_d = compute_mask_dice_iou([gt], [disjoint_map], threshold=1.0)
+    assert dice_d == pytest.approx(0.0)
+    assert iou_d == pytest.approx(0.0)

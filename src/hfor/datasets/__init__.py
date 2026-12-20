@@ -42,6 +42,14 @@ from hfor.datasets.generator import (
     make_default_anomaly_spec,
     write_dataset_to_disk,
 )
+from hfor.datasets.industrial import (
+    INDUSTRIAL_GENERATOR_VERSION,
+    IndustrialIngestConfig,
+    IndustrialMaskMode,
+    ingest_custom_folder,
+    ingest_mvtec_ad,
+    ingest_visa,
+)
 from hfor.datasets.loader import (
     DatasetSummary,
     ImageColorMode,
@@ -49,6 +57,7 @@ from hfor.datasets.loader import (
     load_image_file,
     load_manifest,
     load_sample,
+    load_sample_defect_mask,
     render_node_masks,
     summarize_dataset,
 )
@@ -68,6 +77,7 @@ __all__ = [
     "DEFAULT_APPEARANCE_DEFECT_KINDS",
     "DEFAULT_JEPA_MISMATCH_KINDS",
     "GENERATOR_VERSION",
+    "INDUSTRIAL_GENERATOR_VERSION",
     "PASS1_ANOMALY_TYPES",
     "PASS2_ANOMALY_TYPES",
     "AppearanceDefectKind",
@@ -79,6 +89,8 @@ __all__ = [
     "GeneratedSample",
     "GeneratedScene",
     "ImageColorMode",
+    "IndustrialIngestConfig",
+    "IndustrialMaskMode",
     "JepaMismatchKind",
     "MaterialAppearance",
     "NodeBlueprint",
@@ -100,6 +112,9 @@ __all__ = [
     "get_alternate_colorway",
     "get_archetype",
     "get_colorway",
+    "ingest_custom_folder",
+    "ingest_mvtec_ad",
+    "ingest_visa",
     "inject_appearance_defect",
     "iter_dataset",
     "list_archetypes",
@@ -107,6 +122,7 @@ __all__ = [
     "load_image_file",
     "load_manifest",
     "load_sample",
+    "load_sample_defect_mask",
     "make_default_anomaly_spec",
     "render_background",
     "render_node_masks",

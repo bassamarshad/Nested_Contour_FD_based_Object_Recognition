@@ -688,3 +688,145 @@ def test_isotropic_child_pca_recovery_and_frame_sync() -> None:
     )
     regions = detector.detect_regions(scene.image)
     assert isinstance(regions, list)
+
+
+def test_gdino_sam2_transformers_4x_and_5x_signature_dispatch() -> None:
+    from types import SimpleNamespace
+
+    from hfor.localization.gdino_sam2 import _call_post_process_grounded, _call_post_process_masks
+
+    class _ProcV4:
+        def __init__(self) -> None:
+            self.grounded_kwargs: dict[str, object] = {}
+            self.mask_args: tuple[object, ...] = ()
+
+        def post_process_grounded_object_detection(
+            self,
+            outputs: object,
+            input_ids: object,
+            box_threshold: float = 0.25,
+            text_threshold: float = 0.25,
+            target_sizes: list[tuple[int, int]] | None = None,
+        ) -> list[dict[str, object]]:
+            self.grounded_kwargs = {
+                "box_threshold": box_threshold,
+                "text_threshold": text_threshold,
+                "target_sizes": target_sizes,
+            }
+            return []
+
+        def post_process_masks(
+            self,
+            masks: object,
+            original_sizes: object,
+            reshaped_input_sizes: object,
+        ) -> list[object]:
+            self.mask_args = (masks, original_sizes, reshaped_input_sizes)
+            return []
+
+    class _ProcV5:
+        def __init__(self) -> None:
+            self.grounded_kwargs: dict[str, object] = {}
+            self.mask_args: tuple[object, ...] = ()
+
+        def post_process_grounded_object_detection(
+            self,
+            outputs: object,
+            input_ids: object,
+            threshold: float = 0.25,
+            text_threshold: float = 0.25,
+            target_sizes: list[tuple[int, int]] | None = None,
+        ) -> list[dict[str, object]]:
+            self.grounded_kwargs = {
+                "threshold": threshold,
+                "text_threshold": text_threshold,
+                "target_sizes": target_sizes,
+            }
+            return []
+
+        def post_process_masks(
+            self,
+            masks: object,
+            original_sizes: object,
+        ) -> list[object]:
+            self.mask_args = (masks, original_sizes)
+            return []
+
+    p4 = _ProcV4()
+    _call_post_process_grounded(
+        p4,
+        SimpleNamespace(),
+        torch.zeros((1, 2), dtype=torch.long),
+        box_threshold=0.33,
+        text_threshold=0.22,
+        target_sizes=[(128, 128)],
+    )
+    assert p4.grounded_kwargs["box_threshold"] == pytest.approx(0.33)
+    assert p4.grounded_kwargs["text_threshold"] == pytest.approx(0.22)
+    _call_post_process_masks(
+        p4,
+        torch.zeros((1, 1, 1, 16, 16)),
+        {
+            "original_sizes": torch.tensor([[128, 128]]),
+            "reshaped_input_sizes": torch.tensor([[128, 128]]),
+        },
+    )
+    assert len(p4.mask_args) == 3
+
+    p5 = _ProcV5()
+    _call_post_process_grounded(
+        p5,
+        SimpleNamespace(),
+        torch.zeros((1, 2), dtype=torch.long),
+        box_threshold=0.31,
+        text_threshold=0.21,
+        target_sizes=[(128, 128)],
+    )
+    assert p5.grounded_kwargs["threshold"] == pytest.approx(0.31)
+    assert p5.grounded_kwargs["text_threshold"] == pytest.approx(0.21)
+    _call_post_process_masks(
+        p5,
+        torch.zeros((1, 1, 1, 16, 16)),
+        {"original_sizes": torch.tensor([[128, 128]])},
+    )
+    assert len(p5.mask_args) == 2
+
+
+def test_yolo_sam2_polygon_and_resized_mask_extraction() -> None:
+    from types import SimpleNamespace
+
+    from hfor.localization.yolo_sam2 import YoloSam2Config, YoloSam2Detector
+
+    img = np.zeros((100, 120, 3), dtype=np.uint8)
+    poly = np.array([[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]], dtype=np.float32)
+
+    class _StubBoxes:
+        def __init__(self) -> None:
+            self.xyxy = torch.tensor([[20.0, 20.0, 80.0, 80.0]])
+            self.conf = torch.tensor([0.92])
+            self.cls = torch.tensor([0])
+
+        def __len__(self) -> int:
+            return 1
+
+    class _StubYolo:
+        def predict(self, **kwargs: object) -> list[object]:
+            _ = kwargs
+            return [
+                SimpleNamespace(
+                    names={0: "assembly"},
+                    boxes=_StubBoxes(),
+                    masks=SimpleNamespace(
+                        data=torch.ones((1, 64, 64)),
+                        xy=[poly],
+                    ),
+                )
+            ]
+
+    det = YoloSam2Detector(config=YoloSam2Config(local_files_only=False, device="cpu"))
+    det._yolo_model = _StubYolo()
+    regions = det.detect_regions(img)
+    assert len(regions) == 1
+    assert regions[0].mask.shape == (100, 120)
+    assert regions[0].mask[50, 50] == 255
+    assert regions[0].mask[5, 5] == 0
