@@ -13,9 +13,10 @@ import torch
 from numpy.typing import NDArray
 
 from hfor import __version__
+from hfor.anomaly.calibration import OperatingCalibrationConfig
 from hfor.anomaly.pipeline import Pass2AnomalyPipeline
 from hfor.anomaly.scorer import collect_predicted_anomaly_bboxes
-from hfor.anomaly.types import ObjectFusedAnomalyResult
+from hfor.anomaly.types import FusedScorerConfig, ObjectFusedAnomalyResult
 from hfor.benchmark.metrics import (
     compute_mask_dice_iou,
     compute_pixel_aupro,
@@ -135,10 +136,43 @@ def _build_embedding_config(config: BenchmarkConfig, resolved_device: str) -> Em
             checkpoint_path=config.dinov2_checkpoint,
             local_files_only=config.dinov2_local_files_only,
             model_dir=config.model_dir,
+            cuda_precision=config.cuda_precision,
+            compile_model=config.compile_model,
             device=resolved_device,
         ),
         multiscale_patch=MultiScalePatchConfig(device=resolved_device),
     )
+
+
+def _build_fused_config(config: BenchmarkConfig) -> FusedScorerConfig:
+    if config.mem_trigger_override is not None:
+        return FusedScorerConfig(mem_trigger=config.mem_trigger_override)
+    return FusedScorerConfig()
+
+
+def _split_golden_for_calibration(
+    localized_list: Sequence[LocalizedObjectResult],
+    *,
+    min_per_category: int,
+) -> tuple[list[LocalizedObjectResult], list[LocalizedObjectResult]]:
+    """Deterministically split golden objects into ``(fit_items, cal_items)`` per category."""
+    by_class: dict[str, list[LocalizedObjectResult]] = {}
+    for loc in localized_list:
+        by_class.setdefault(loc.graph.object_class, []).append(loc)
+
+    fit_items: list[LocalizedObjectResult] = []
+    cal_items: list[LocalizedObjectResult] = []
+    for _, items in sorted(by_class.items()):
+        if len(items) < min_per_category:
+            fit_items.extend(items)
+            continue
+        cal_count = max(2, min(len(items) - 3, round(0.25 * len(items))))
+        if cal_count <= 0 or len(items) - cal_count < 2:
+            fit_items.extend(items)
+            continue
+        fit_items.extend(items[:-cal_count])
+        cal_items.extend(items[-cal_count:])
+    return fit_items, cal_items
 
 
 def _generate_nominal_split(
@@ -928,6 +962,8 @@ def run_benchmark(
             raise ValueError(msg)
 
     pipeline: Pass2AnomalyPipeline | None = None
+    fused_cfg = _build_fused_config(cfg)
+    cal_cfg = OperatingCalibrationConfig(target_fpr=cfg.calibration_target_fpr)
     fit_time_ms = 0.0
     if not dataset_only:
         train_localized: list[LocalizedObjectResult] = []
@@ -961,6 +997,9 @@ def run_benchmark(
                 seed=cfg.train_seed,
                 device=resolved_device,
             ),
+            fused_config=fused_cfg,
+            calibrate_thresholds=cfg.calibrate_thresholds,
+            calibration_config=cal_cfg,
         )
         fit_time_ms = (time.perf_counter() - t_fit_start) * 1000.0
 
@@ -1127,15 +1166,25 @@ def run_benchmark(
                     if loc is not None:
                         ds_fit_locs.append(loc)
                 if ds_fit_locs:
+                    if cfg.calibrate_thresholds:
+                        fit_locs, cal_locs = _split_golden_for_calibration(
+                            ds_fit_locs,
+                            min_per_category=cfg.min_golden_for_calibration,
+                        )
+                    else:
+                        fit_locs, cal_locs = ds_fit_locs, []
                     eval_pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
-                        ds_fit_locs,
+                        fit_locs,
                         embedding_config=emb_cfg,
                         jepa_train_config=JepaTrainConfig(
                             epochs=cfg.jepa_epochs,
                             seed=cfg.train_seed,
                             device=resolved_device,
                         ),
+                        fused_config=fused_cfg,
                     )
+                    if cfg.calibrate_thresholds and cal_locs:
+                        eval_pipeline.calibrate_from_localized(cal_locs, cal_config=cal_cfg)
                     fit_time_ms = (time.perf_counter() - t_ds_fit) * 1000.0
             elif fit_source and cfg.mode == BenchmarkMode.ALL:
                 # Re-fit leak-free on dataset golden split so dataset metrics match dataset domain.
@@ -1150,15 +1199,25 @@ def run_benchmark(
                     if loc is not None:
                         ds_fit_locs_all.append(loc)
                 if ds_fit_locs_all:
+                    if cfg.calibrate_thresholds:
+                        fit_locs_all, cal_locs_all = _split_golden_for_calibration(
+                            ds_fit_locs_all,
+                            min_per_category=cfg.min_golden_for_calibration,
+                        )
+                    else:
+                        fit_locs_all, cal_locs_all = ds_fit_locs_all, []
                     eval_pipeline, _ = Pass2AnomalyPipeline.fit_from_localized(
-                        ds_fit_locs_all,
+                        fit_locs_all,
                         embedding_config=emb_cfg,
                         jepa_train_config=JepaTrainConfig(
                             epochs=cfg.jepa_epochs,
                             seed=cfg.train_seed,
                             device=resolved_device,
                         ),
+                        fused_config=fused_cfg,
                     )
+                    if cfg.calibrate_thresholds and cal_locs_all:
+                        eval_pipeline.calibrate_from_localized(cal_locs_all, cal_config=cal_cfg)
 
             if eval_pipeline is not None:
                 split_label = f"dataset:{data_dir.name or 'data'}"

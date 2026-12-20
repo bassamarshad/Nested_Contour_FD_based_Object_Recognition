@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -58,6 +59,13 @@ class BenchmarkConfig(BaseModel):
     save_overlays_dir: Path | None = None
     parent_prompts: tuple[str, ...] | None = None
     child_prompts: tuple[str, ...] | None = None
+    mem_trigger_override: float | None = Field(default=None, gt=0.0, le=10.0, allow_inf_nan=False)
+    calibrate_thresholds: bool = False
+    calibration_target_fpr: float = Field(default=0.05, gt=0.0, lt=0.5, allow_inf_nan=False)
+    min_golden_for_calibration: int = Field(default=6, ge=2, le=100)
+    cuda_precision: Literal["fp16", "bf16", "fp32"] = "fp16"
+    compile_model: bool = False
+    onnx_dir: Path | None = None
     device: str = Field(default="auto", min_length=1)
 
 

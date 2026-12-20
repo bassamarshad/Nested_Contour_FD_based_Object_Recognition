@@ -19,7 +19,19 @@ import typer
 from pydantic import BaseModel, ConfigDict, Field
 
 from hfor import __version__
-from hfor.anomaly import Pass2AnomalyPipeline, summarize_fused_results
+from hfor.acceleration import (
+    export_dinov2_onnx,
+    run_acceleration_benchmark,
+    save_acceleration_report,
+)
+from hfor.anomaly import (
+    BundleIntegrityError,
+    FusedScorerConfig,
+    OperatingCalibrationConfig,
+    Pass2AnomalyPipeline,
+    summarize_fused_results,
+    verify_pipeline_bundle,
+)
 from hfor.benchmark import (
     BenchmarkConfig,
     BenchmarkMode,
@@ -92,6 +104,8 @@ from hfor.runtime import (
     run_torch_smoke,
 )
 from hfor.schema.graph import SCHEMA_VERSION, export_json_schema, load_graph, save_graph
+from hfor.serving import BatchInspectionWorker, ServingConfig, create_app
+from hfor.serving.api import build_serving_localizer
 from hfor.viz import (
     render_canonical_diagnostic_panel,
     render_scene_overlay,
@@ -1585,6 +1599,21 @@ def build_pipeline_command(
         str,
         typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
     ] = "auto",
+    mem_trigger: Annotated[
+        float | None,
+        typer.Option("--mem-trigger", help="Optional override for global memory bank trigger."),
+    ] = None,
+    calibrate_thresholds: Annotated[
+        bool,
+        typer.Option(
+            "--calibrate-thresholds/--no-calibrate-thresholds",
+            help="Calibrate per-category operating thresholds from golden holdout.",
+        ),
+    ] = False,
+    target_fpr: Annotated[
+        float,
+        typer.Option("--target-fpr", min=0.001, max=0.49, help="Target FPR for calibration."),
+    ] = 0.05,
 ) -> None:
     """Fit and persist a unified Pass 2 pipeline (memory bank + JEPA + structural model)."""
     try:
@@ -1612,11 +1641,39 @@ def build_pipeline_command(
             ),
             multiscale_patch=MultiScalePatchConfig(device=device),
         )
+        fused_cfg = (
+            FusedScorerConfig(mem_trigger=mem_trigger)
+            if mem_trigger is not None
+            else FusedScorerConfig()
+        )
+        fit_objs = localized
+        cal_objs: list[LocalizedObjectResult] = []
+        if calibrate_thresholds and len(localized) >= 6:
+            by_cls: dict[str, list[LocalizedObjectResult]] = {}
+            for obj in localized:
+                by_cls.setdefault(obj.graph.object_class, []).append(obj)
+            fit_objs = []
+            for objs in by_cls.values():
+                if len(objs) >= 6:
+                    n_cal = max(2, min(len(objs) - 3, round(0.25 * len(objs))))
+                    fit_objs.extend(objs[:-n_cal])
+                    cal_objs.extend(objs[-n_cal:])
+                else:
+                    fit_objs.extend(objs)
+
         pipeline, jepa_metrics = Pass2AnomalyPipeline.fit_from_localized(
-            localized,
+            fit_objs,
             embedding_config=emb_cfg,
             jepa_train_config=JepaTrainConfig(epochs=jepa_epochs, device=device),
+            fused_config=fused_cfg,
         )
+        calibrated_cats: dict[str, object] = {}
+        if calibrate_thresholds and cal_objs:
+            raw_cal = pipeline.calibrate_from_localized(
+                cal_objs,
+                cal_config=OperatingCalibrationConfig(target_fpr=target_fpr),
+            )
+            calibrated_cats = {k: v.model_dump() for k, v in raw_cal.items()}
         manifest_path = pipeline.save(output_dir)
     except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
         typer.echo(str(exc), err=True)
@@ -1625,11 +1682,48 @@ def build_pipeline_command(
     payload = {
         "pipeline_dir": str(output_dir),
         "manifest_path": str(manifest_path),
+        "bundle_id": pipeline.bundle_id,
         "object_classes": list(pipeline.memory_bank.object_classes),
         "object_count": len(localized),
+        "calibrated_categories": calibrated_cats,
         "jepa_metrics": jepa_metrics.model_dump(),
     }
     typer.echo(json.dumps(payload, indent=2))
+
+
+@pipeline_app.command("verify")
+def verify_pipeline_command(
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Persisted Pass 2 pipeline directory to verify."),
+    ],
+    require_checksums: Annotated[
+        bool,
+        typer.Option(
+            "--require-checksums/--allow-legacy",
+            help="Fail if manifest does not record SHA-256 file_checksums.",
+        ),
+    ] = True,
+) -> None:
+    """Verify SHA-256 checksum integrity of a persisted Pass 2 pipeline bundle."""
+    try:
+        verified, checksums = verify_pipeline_bundle(
+            model_dir,
+            require_checksums=require_checksums,
+        )
+    except (BundleIntegrityError, FileNotFoundError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "model_dir": str(model_dir),
+                "verified": verified,
+                "file_count": len(checksums),
+            },
+            indent=2,
+        )
+    )
 
 
 @app.command("inspect")
@@ -1696,10 +1790,26 @@ def inspect_command(
         str,
         typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
     ] = "auto",
+    onnx_dir: Annotated[
+        Path | None,
+        typer.Option("--onnx-dir", help="Optional ONNX directory for dense visual encoder."),
+    ] = None,
+    verify_checksums: Annotated[
+        bool,
+        typer.Option(
+            "--verify-checksums/--no-verify-checksums",
+            help="Verify SHA-256 bundle checksums before loading.",
+        ),
+    ] = True,
 ) -> None:
     """Run end-to-end Pass 2 fused micro-anomaly inspection on an input image."""
     try:
-        pipeline = Pass2AnomalyPipeline.load(model_dir, device=device)
+        pipeline = Pass2AnomalyPipeline.load(
+            model_dir,
+            device=device,
+            verify_checksums=verify_checksums,
+            onnx_dir=onnx_dir,
+        )
         resolved_loc = LocalizationBackend(backend)
         image_rgb = load_image_file(image, mode="rgb")
         chosen_w = yolo_weights if resolved_loc == LocalizationBackend.YOLO_SAM2 else fpn_weights
@@ -1874,9 +1984,35 @@ def benchmark_command(
         str,
         typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
     ] = "auto",
+    mem_trigger: Annotated[
+        float | None,
+        typer.Option("--mem-trigger", help="Optional override for global memory bank trigger."),
+    ] = None,
+    calibrate_thresholds: Annotated[
+        bool,
+        typer.Option(
+            "--calibrate-thresholds/--no-calibrate-thresholds",
+            help="Calibrate per-category operating thresholds from disjoint golden holdout.",
+        ),
+    ] = False,
+    target_fpr: Annotated[
+        float,
+        typer.Option("--target-fpr", min=0.001, max=0.49, help="Target FPR for calibration."),
+    ] = 0.05,
+    cuda_precision: Annotated[
+        str,
+        typer.Option("--cuda-precision", help="CUDA AMP precision: fp16, bf16, or fp32."),
+    ] = "fp16",
+    compile_model: Annotated[
+        bool,
+        typer.Option("--compile/--no-compile", help="Enable torch.compile with eager fallback."),
+    ] = False,
 ) -> None:
     """Run Pass 2 vs. Pass 1 benchmarks across synthetic, stress, multi-object, and /data."""
     try:
+        if cuda_precision not in ("fp16", "bf16", "fp32"):
+            msg = f"Invalid --cuda-precision: {cuda_precision!r} (expected fp16, bf16, or fp32)."
+            raise ValueError(msg)
         parsed_layers: tuple[int, ...] | None = None
         if dinov2_layers:
             parsed_layers = tuple(
@@ -1905,6 +2041,11 @@ def benchmark_command(
             save_overlays_dir=save_overlays_dir,
             parent_prompts=_parse_csv_strings(parent_prompts),
             child_prompts=_parse_csv_strings(child_prompts),
+            mem_trigger_override=mem_trigger,
+            calibrate_thresholds=calibrate_thresholds,
+            calibration_target_fpr=target_fpr,
+            cuda_precision=cuda_precision,  # type: ignore[arg-type]
+            compile_model=compile_model,
             device=device,
         )
         report = run_benchmark(cfg, data_dir=data_dir)
@@ -2011,6 +2152,330 @@ def cache_yolo_command(
             indent=2,
         )
     )
+
+
+@models_app.command("export-onnx")
+def export_onnx_command(
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Target directory for dinov2.onnx + manifest."),
+    ],
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    input_size: Annotated[
+        int,
+        typer.Option("--input-size", min=56, max=1024, help="Input resolution divisible by 14."),
+    ] = 224,
+    dinov2_layers: Annotated[
+        str | None,
+        typer.Option("--dinov2-layers", help="Optional intermediate layers (e.g. -4,-1)."),
+    ] = "-4,-1",
+    pretrained: Annotated[
+        bool,
+        typer.Option("--pretrained/--no-pretrained", help="Load cached pretrained weights."),
+    ] = True,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Directory containing cached DINOv2 weights."),
+    ] = Path("/models"),
+    opset_version: Annotated[
+        int,
+        typer.Option("--opset", min=11, max=22, help="ONNX opset version."),
+    ] = 17,
+    verify_parity: Annotated[
+        bool,
+        typer.Option("--verify-parity/--no-verify-parity", help="Verify ORT vs PyTorch parity."),
+    ] = True,
+) -> None:
+    """Export a DINOv2 encoder (single or multi-layer) to ONNX Runtime format."""
+    from hfor.embeddings.encoders import TimmDinov2Encoder
+
+    try:
+        parsed_layers: tuple[int, ...] | None = None
+        if dinov2_layers:
+            parsed_layers = tuple(
+                int(tok.strip()) for tok in dinov2_layers.split(",") if tok.strip()
+            )
+        enc = TimmDinov2Encoder(
+            Dinov2Config(
+                model_name=model_name,
+                input_size=input_size,
+                feature_layers=parsed_layers,
+                pretrained=pretrained,
+                model_dir=model_dir,
+                local_files_only=True,
+                device="cpu",
+            )
+        )
+        onnx_path, manifest = export_dinov2_onnx(
+            enc,
+            output_dir,
+            opset_version=opset_version,
+            verify_parity=verify_parity,
+        )
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    payload = manifest.model_dump()
+    payload["onnx_path"] = str(onnx_path)
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@app.command("serve")
+def serve_command(
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Persisted Pass 2 pipeline bundle directory."),
+    ],
+    host: Annotated[str, typer.Option("--host", help="Bind host address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Bind port.")] = 8000,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: neural_fpn, gdino_sam2, yolo_sam2."),
+    ] = LocalizationBackend.NEURAL_FPN.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional NeuralFpn checkpoint path."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional SAM 2 weights path."),
+    ] = None,
+    model_cache_dir: Annotated[
+        Path,
+        typer.Option("--weights-model-dir", help="Local cache dir for pretrained weights."),
+    ] = Path("/models"),
+    onnx_dir: Annotated[
+        Path | None,
+        typer.Option("--onnx-dir", help="Optional ONNX directory for dense visual encoder."),
+    ] = None,
+    verify_checksums: Annotated[
+        bool,
+        typer.Option(
+            "--verify-checksums/--no-verify-checksums",
+            help="Verify SHA-256 bundle checksums on startup.",
+        ),
+    ] = True,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Start the stateless FastAPI Pass 2 HTTP inspection service."""
+    import uvicorn
+
+    try:
+        cfg = ServingConfig(
+            model_dir=model_dir,
+            onnx_dir=onnx_dir,
+            backend=LocalizationBackend(backend),
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
+            model_cache_dir=model_cache_dir,
+            verify_checksums=verify_checksums,
+            device=device,
+        )
+        fastapi_app = create_app(cfg)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command("worker")
+def worker_command(
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Persisted Pass 2 pipeline bundle directory."),
+    ],
+    input_dir: Annotated[
+        Path,
+        typer.Option("--input-dir", help="Input directory containing images to inspect."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Output directory for atomic JSON/PNG artifacts."),
+    ],
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Localization backend: neural_fpn, gdino_sam2, yolo_sam2."),
+    ] = LocalizationBackend.NEURAL_FPN.value,
+    fpn_weights: Annotated[
+        Path | None,
+        typer.Option("--fpn-weights", help="Optional NeuralFpn checkpoint path."),
+    ] = None,
+    yolo_weights: Annotated[
+        Path | None,
+        typer.Option("--yolo-weights", help="Optional YOLO weights path."),
+    ] = None,
+    sam_weights: Annotated[
+        Path | None,
+        typer.Option("--sam-weights", help="Optional SAM 2 weights path."),
+    ] = None,
+    model_cache_dir: Annotated[
+        Path,
+        typer.Option("--weights-model-dir", help="Local cache dir for pretrained weights."),
+    ] = Path("/models"),
+    onnx_dir: Annotated[
+        Path | None,
+        typer.Option("--onnx-dir", help="Optional ONNX directory for dense visual encoder."),
+    ] = None,
+    save_overlays: Annotated[
+        bool,
+        typer.Option("--save-overlays/--no-save-overlays", help="Save overlay PNG per image."),
+    ] = False,
+    save_panels: Annotated[
+        bool,
+        typer.Option("--save-panels/--no-save-panels", help="Save diagnostic panel PNG."),
+    ] = False,
+    once: Annotated[
+        bool,
+        typer.Option("--once/--watch", help="Run a single pass or poll continuously."),
+    ] = True,
+    poll_interval: Annotated[
+        float,
+        typer.Option("--poll-interval", min=0.1, max=3600.0, help="Watch polling interval (sec)."),
+    ] = 2.0,
+    verify_checksums: Annotated[
+        bool,
+        typer.Option(
+            "--verify-checksums/--no-verify-checksums",
+            help="Verify SHA-256 bundle checksums on startup.",
+        ),
+    ] = True,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+) -> None:
+    """Run the idempotent batch directory Pass 2 inspection worker."""
+    try:
+        resolved_dev = detect_device(prefer_cuda=(device != "cpu")).selected_device
+        if device != "auto":
+            resolved_dev = device
+        pipeline = Pass2AnomalyPipeline.load(
+            model_dir,
+            device=resolved_dev,
+            verify_checksums=verify_checksums,
+            onnx_dir=onnx_dir,
+        )
+        cfg = ServingConfig(
+            model_dir=model_dir,
+            onnx_dir=onnx_dir,
+            backend=LocalizationBackend(backend),
+            fpn_weights=fpn_weights,
+            yolo_weights=yolo_weights,
+            sam_weights=sam_weights,
+            model_cache_dir=model_cache_dir,
+            verify_checksums=verify_checksums,
+            device=resolved_dev,
+        )
+        localizer = build_serving_localizer(
+            cfg,
+            canvas_size=pipeline.canvas_size,
+            tile_scales=pipeline.tile_scales or (64, 128),
+            resolved_device=resolved_dev,
+        )
+        worker = BatchInspectionWorker(
+            pipeline,
+            localizer,
+            input_dir=input_dir,
+            output_dir=output_dir,
+            save_overlays=save_overlays,
+            save_panels=save_panels,
+        )
+        report = worker.run_once() if once else worker.watch(poll_interval_seconds=poll_interval)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(report.model_dump_json(indent=2))
+
+
+@app.command("benchmark-accel")
+def benchmark_accel_command(
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="timm DINOv2 model identifier."),
+    ] = "vit_small_patch14_dinov2.lvd142m",
+    input_size: Annotated[
+        int,
+        typer.Option("--input-size", min=56, max=1024, help="DINOv2 input image size."),
+    ] = 224,
+    dinov2_layers: Annotated[
+        str | None,
+        typer.Option("--dinov2-layers", help="Optional intermediate layers (e.g. -4,-1)."),
+    ] = "-4,-1",
+    pretrained: Annotated[
+        bool,
+        typer.Option("--pretrained/--no-pretrained", help="Use cached pretrained DINOv2 weights."),
+    ] = False,
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Local directory containing mounted /models weights."),
+    ] = Path("/models"),
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Target PyTorch device: auto, cpu, or cuda:0."),
+    ] = "auto",
+    warmup_iters: Annotated[
+        int,
+        typer.Option("--warmup", min=0, max=50, help="Warmup iterations per backend."),
+    ] = 2,
+    measure_iters: Annotated[
+        int,
+        typer.Option("--iters", min=1, max=100, help="Measured iterations per backend."),
+    ] = 6,
+    include_compile: Annotated[
+        bool,
+        typer.Option("--compile/--no-compile", help="Include torch.compile benchmark row."),
+    ] = False,
+    include_onnx: Annotated[
+        bool,
+        typer.Option("--onnx/--no-onnx", help="Include ONNX Runtime CPU benchmark row."),
+    ] = True,
+    onnx_dir: Annotated[
+        Path | None,
+        typer.Option("--onnx-dir", help="Optional pre-exported ONNX directory."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", help="Optional directory for JSON & Markdown reports."),
+    ] = None,
+) -> None:
+    """Profile Pass 2 embedding extraction across batching, AMP, torch.compile, and ORT."""
+    try:
+        parsed_layers: tuple[int, ...] | None = None
+        if dinov2_layers:
+            parsed_layers = tuple(
+                int(tok.strip()) for tok in dinov2_layers.split(",") if tok.strip()
+            )
+        report = run_acceleration_benchmark(
+            model_name=model_name,
+            input_size=input_size,
+            feature_layers=parsed_layers,
+            pretrained=pretrained,
+            model_dir=model_dir,
+            device=device,
+            warmup_iters=warmup_iters,
+            measure_iters=measure_iters,
+            include_compile=include_compile,
+            include_onnx=include_onnx,
+            onnx_dir=onnx_dir,
+        )
+        if output_dir is not None:
+            save_acceleration_report(report, output_dir)
+    except (FileNotFoundError, ValueError, RuntimeError, pydantic.ValidationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(report.model_dump_json(indent=2))
 
 
 @app.command("benchmark-compare")

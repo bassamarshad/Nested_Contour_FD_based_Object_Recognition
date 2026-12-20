@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from hfor.anomaly.bundle import (
+    BundleIntegrityError,
+    compute_bundle_checksums,
+    derive_bundle_id,
+    verify_pipeline_bundle,
+)
+from hfor.anomaly.calibration import (
+    OperatingCalibrationConfig,
+    calibrate_operating_thresholds,
+)
 from hfor.anomaly.pipeline import Pass2AnomalyPipeline
 from hfor.anomaly.scorer import (
     FusedAnomalyScorer,
@@ -12,6 +22,7 @@ from hfor.anomaly.scorer import (
 from hfor.anomaly.structural import NominalStructuralModel
 from hfor.anomaly.types import (
     ArchetypeStructuralModel,
+    CategoryOperatingThreshold,
     FusedScorerConfig,
     MissingSlotDetection,
     NodeFusedScore,
@@ -27,6 +38,8 @@ from hfor.anomaly.types import (
 
 __all__ = [
     "ArchetypeStructuralModel",
+    "BundleIntegrityError",
+    "CategoryOperatingThreshold",
     "FusedAnomalyScorer",
     "FusedScorerConfig",
     "MissingSlotDetection",
@@ -35,13 +48,18 @@ __all__ = [
     "NominalStructuralModel",
     "ObjectFusedAnomalyResult",
     "ObjectStructuralScoreResult",
+    "OperatingCalibrationConfig",
     "Pass2AnomalyPipeline",
     "Pass2PipelineManifest",
     "SlotStructuralPrototype",
     "StageTimingMs",
     "StructuralConfig",
     "StructuralModelManifest",
+    "calibrate_operating_thresholds",
     "collect_predicted_anomaly_bboxes",
+    "compute_bundle_checksums",
+    "derive_bundle_id",
     "extract_residual_defect_bboxes",
     "summarize_fused_results",
+    "verify_pipeline_bundle",
 ]

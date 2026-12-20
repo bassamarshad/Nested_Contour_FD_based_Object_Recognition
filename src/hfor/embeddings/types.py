@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -43,7 +44,10 @@ class Dinov2Config(BaseModel):
     local_files_only: bool = True
     device: str = Field(default="auto", min_length=1)
     use_fp16_on_cuda: bool = True
-    batch_size: int = Field(default=16, ge=1, le=256)
+    cuda_precision: Literal["fp16", "bf16", "fp32"] = "fp16"
+    compile_model: bool = False
+    compile_mode: str = Field(default="default", min_length=1)
+    batch_size: int = Field(default=32, ge=1, le=256)
     normalize_embeddings: bool = True
     init_seed: int = 42
     feature_layers: tuple[int, ...] | None = None
@@ -96,6 +100,7 @@ class EmbeddingConfig(BaseModel):
     min_crop_size: int = Field(default=24, ge=8, le=512)
     hybrid_crop_weight: float = Field(default=0.60, ge=0.0, le=1.0, allow_inf_nan=False)
     max_node_patches: int = Field(default=384, ge=16, le=2048)
+    unified_batch_encoding: bool = True
     inline_vectors: bool = False
 
 

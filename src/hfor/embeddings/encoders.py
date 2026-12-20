@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,6 +24,8 @@ from hfor.embeddings.types import (
     MultiScalePatchConfig,
 )
 from hfor.runtime import detect_device
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class DenseVisualEncoder(Protocol):
@@ -179,6 +182,19 @@ class TimmDinov2Encoder:
 
         self.model.to(self.device)
         self.model.eval()
+        self._compiled: bool = False
+        if self.config.compile_model and hasattr(torch, "compile"):
+            try:
+                compiled_mod = torch.compile(self.model, mode=self.config.compile_mode)
+                self.model = compiled_mod  # type: ignore[assignment]
+                self._compiled = True
+            except Exception as exc:
+                _LOGGER.warning(
+                    "torch.compile failed (%s); falling back to eager execution for %s.",
+                    exc,
+                    self.model_name,
+                )
+                self._compiled = False
 
         model_any: Any = self.model
         patch_embed = model_any.patch_embed
@@ -236,7 +252,11 @@ class TimmDinov2Encoder:
 
         global_chunks: list[NDArray[np.float32]] = []
         grid_chunks: list[NDArray[np.float32]] = []
-        use_amp = self.device.type == "cuda" and self.config.use_fp16_on_cuda
+        precision = self.config.cuda_precision
+        if not self.config.use_fp16_on_cuda:
+            precision = "fp32"
+        use_amp = self.device.type == "cuda" and precision in ("fp16", "bf16")
+        amp_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
         model_any: Any = self.model
         inter_indices = (
             self._resolve_intermediate_indices(model_any)
@@ -256,7 +276,7 @@ class TimmDinov2Encoder:
                 tensor = (tensor - self._mean) / self._std
                 if inter_indices is not None:
                     if use_amp:
-                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
                             inter_out: list[tuple[torch.Tensor, torch.Tensor]] = (
                                 model_any.get_intermediate_layers(
                                     tensor,
@@ -297,7 +317,7 @@ class TimmDinov2Encoder:
                         raise RuntimeError(msg)
                 else:
                     if use_amp:
-                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
                             feats: torch.Tensor = model_any.forward_features(tensor)
                     else:
                         feats = model_any.forward_features(tensor)

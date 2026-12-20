@@ -35,6 +35,11 @@ RUN pip install --no-cache-dir \
     "typer>=0.12.0,<1.0.0" \
     "transformers>=4.48.0,<6.0.0" \
     "ultralytics>=8.3.0,<9.0.0" \
+    "fastapi>=0.115.0,<1.0.0" \
+    "uvicorn>=0.30.0,<1.0.0" \
+    "python-multipart>=0.0.9,<1.0.0" \
+    "onnx>=1.16.0,<2.0.0" \
+    "onnxruntime>=1.19.0,<2.0.0" \
     && if pip show opencv-python >/dev/null 2>&1; then pip uninstall -y opencv-python; fi \
     && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10.0,<5.0.0"
 
@@ -45,7 +50,8 @@ RUN pip install --no-cache-dir \
     "pytest>=8.2.0,<9.0.0" \
     "pytest-cov>=5.0.0,<6.0.0" \
     "ruff>=0.5.0,<1.0.0" \
-    "mypy>=1.10.0,<2.0.0"
+    "mypy>=1.10.0,<2.0.0" \
+    "httpx>=0.27.0,<1.0.0"
 
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
@@ -58,7 +64,9 @@ ENV PYTEST_ADDOPTS="-o cache_dir=/tmp/.pytest_cache" \
     TORCH_HOME="/tmp/.cache/torch" \
     HF_HOME="/tmp/.cache/huggingface" \
     YOLO_CONFIG_DIR="/tmp/.config/Ultralytics" \
-    MPLCONFIGDIR="/tmp/.config/matplotlib"
+    MPLCONFIGDIR="/tmp/.config/matplotlib" \
+    TORCHINDUCTOR_CACHE_DIR="/tmp/.cache/torch_inductor" \
+    TRITON_CACHE_DIR="/tmp/.cache/triton"
 
 USER appuser
 CMD ["bash"]
@@ -85,7 +93,9 @@ ENV HOME="/tmp" \
     TORCH_HOME="/tmp/.cache/torch" \
     HF_HOME="/tmp/.cache/huggingface" \
     YOLO_CONFIG_DIR="/tmp/.config/Ultralytics" \
-    MPLCONFIGDIR="/tmp/.config/matplotlib"
+    MPLCONFIGDIR="/tmp/.config/matplotlib" \
+    TORCHINDUCTOR_CACHE_DIR="/tmp/.cache/torch_inductor" \
+    TRITON_CACHE_DIR="/tmp/.cache/triton"
 
 USER appuser
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["hfor", "health"]

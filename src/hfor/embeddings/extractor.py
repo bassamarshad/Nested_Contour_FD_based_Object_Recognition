@@ -235,10 +235,6 @@ class HierarchicalEmbeddingExtractor:
         canvas_size = crop.transform.canvas_size
         parent_area = float(max(int(np.count_nonzero(crop.canonical_parent_mask > 0)), 1))
         parent_scale = math.sqrt(parent_area)
-
-        parent_out = self.encoder.encode_batch([crop.canonical_rgb])
-        dense_feature_map = np.asarray(parent_out.patch_grids[0], dtype=np.float32)
-        parent_global = np.asarray(parent_out.global_tokens[0], dtype=np.float32)
         norm_flag = self.normalize_embeddings
 
         node_masks_canonical: dict[str, NDArray[np.uint8]] = {}
@@ -270,25 +266,108 @@ class HierarchicalEmbeddingExtractor:
                 crop_masks.append(mask_c)
                 crop_windows.append(win_c)
 
+        tiles = localized.tile_grid.tiles
         crop_vecs: dict[str, NDArray[np.float32]] = {}
         crop_patch_data: dict[
             str, tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]
         ] = {}
-        if crop_rgbs:
-            crop_out = self.encoder.encode_batch(crop_rgbs)
+        tile_embeddings: list[TileEmbedding] = []
+
+        if self.config.unified_batch_encoding and (crop_rgbs or tiles):
+            combined_images: list[NDArray[np.uint8]] = [crop.canonical_rgb]
+            combined_images.extend(crop_rgbs)
+            combined_images.extend(tile.rgb for tile in tiles)
+            combined_out = self.encoder.encode_batch(combined_images)
+            model_name = combined_out.model_name
+            layer_name = combined_out.layer
+
+            dense_feature_map = np.asarray(combined_out.patch_grids[0], dtype=np.float32)
+            parent_global = np.asarray(combined_out.global_tokens[0], dtype=np.float32)
+
+            crop_offset = 1
             for idx, nid in enumerate(crop_node_ids):
+                grid_idx = crop_offset + idx
                 crop_vecs[nid] = _pool_patch_grid_with_mask(
-                    crop_out.patch_grids[idx],
+                    combined_out.patch_grids[grid_idx],
                     crop_masks[idx],
                     normalize=norm_flag,
                 )
                 crop_patch_data[nid] = _extract_foreground_patch_data(
-                    crop_out.patch_grids[idx],
+                    combined_out.patch_grids[grid_idx],
                     crop_masks[idx],
                     crop_window=crop_windows[idx],
                     normalize=norm_flag,
                     max_patches=self.config.max_node_patches,
                 )
+
+            tile_offset = crop_offset + len(crop_rgbs)
+            for idx, tile in enumerate(tiles):
+                t_vec = _pool_patch_grid_with_mask(
+                    combined_out.patch_grids[tile_offset + idx],
+                    tile.mask,
+                    normalize=norm_flag,
+                )
+                t_key = f"{graph.graph_id}:tile:{tile.spec.tile_id}"
+                t_ref = build_embedding_ref(
+                    t_vec,
+                    model_name=model_name,
+                    layer=layer_name,
+                    index_key=t_key,
+                    inline_vector=self.config.inline_vectors,
+                )
+                tile_embeddings.append(
+                    TileEmbedding(
+                        spec=tile.spec,
+                        vector=t_vec,
+                        embedding_ref=t_ref,
+                    )
+                )
+        else:
+            parent_out = self.encoder.encode_batch([crop.canonical_rgb])
+            model_name = parent_out.model_name
+            layer_name = parent_out.layer
+            dense_feature_map = np.asarray(parent_out.patch_grids[0], dtype=np.float32)
+            parent_global = np.asarray(parent_out.global_tokens[0], dtype=np.float32)
+
+            if crop_rgbs:
+                crop_out = self.encoder.encode_batch(crop_rgbs)
+                for idx, nid in enumerate(crop_node_ids):
+                    crop_vecs[nid] = _pool_patch_grid_with_mask(
+                        crop_out.patch_grids[idx],
+                        crop_masks[idx],
+                        normalize=norm_flag,
+                    )
+                    crop_patch_data[nid] = _extract_foreground_patch_data(
+                        crop_out.patch_grids[idx],
+                        crop_masks[idx],
+                        crop_window=crop_windows[idx],
+                        normalize=norm_flag,
+                        max_patches=self.config.max_node_patches,
+                    )
+
+            if tiles:
+                tile_out = self.encoder.encode_batch([tile.rgb for tile in tiles])
+                for idx, tile in enumerate(tiles):
+                    t_vec = _pool_patch_grid_with_mask(
+                        tile_out.patch_grids[idx],
+                        tile.mask,
+                        normalize=norm_flag,
+                    )
+                    t_key = f"{graph.graph_id}:tile:{tile.spec.tile_id}"
+                    t_ref = build_embedding_ref(
+                        t_vec,
+                        model_name=tile_out.model_name,
+                        layer=tile_out.layer,
+                        index_key=t_key,
+                        inline_vector=self.config.inline_vectors,
+                    )
+                    tile_embeddings.append(
+                        TileEmbedding(
+                            spec=tile.spec,
+                            vector=t_vec,
+                            embedding_ref=t_ref,
+                        )
+                    )
 
         full_window = (0, 0, canvas_size, canvas_size)
         node_embeddings: dict[str, NodeEmbedding] = {}
@@ -340,8 +419,8 @@ class HierarchicalEmbeddingExtractor:
             index_key = f"{graph.graph_id}:node:{node.node_id}"
             emb_ref = build_embedding_ref(
                 final_vec,
-                model_name=parent_out.model_name,
-                layer=parent_out.layer,
+                model_name=model_name,
+                layer=layer_name,
                 index_key=index_key,
                 inline_vector=self.config.inline_vectors,
             )
@@ -358,40 +437,14 @@ class HierarchicalEmbeddingExtractor:
                 patch_canonical_bboxes=node_patch_bboxes,
             )
 
-        tile_embeddings: list[TileEmbedding] = []
-        tiles = localized.tile_grid.tiles
-        if tiles:
-            tile_out = self.encoder.encode_batch([tile.rgb for tile in tiles])
-            for idx, tile in enumerate(tiles):
-                t_vec = _pool_patch_grid_with_mask(
-                    tile_out.patch_grids[idx],
-                    tile.mask,
-                    normalize=norm_flag,
-                )
-                t_key = f"{graph.graph_id}:tile:{tile.spec.tile_id}"
-                t_ref = build_embedding_ref(
-                    t_vec,
-                    model_name=tile_out.model_name,
-                    layer=tile_out.layer,
-                    index_key=t_key,
-                    inline_vector=self.config.inline_vectors,
-                )
-                tile_embeddings.append(
-                    TileEmbedding(
-                        spec=tile.spec,
-                        vector=t_vec,
-                        embedding_ref=t_ref,
-                    )
-                )
-
         parent_embedding = node_embeddings[graph.root_node_id]
         return ObjectEmbeddingBundle(
             graph_id=graph.graph_id,
             source_image_id=graph.source_image_id,
             object_class=graph.object_class,
             parent_node_id=graph.root_node_id,
-            model_name=parent_out.model_name,
-            layer=parent_out.layer,
+            model_name=model_name,
+            layer=layer_name,
             dim=self.encoder.embedding_dim,
             parent_embedding=parent_embedding,
             node_embeddings=node_embeddings,

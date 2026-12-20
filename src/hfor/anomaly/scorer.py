@@ -60,6 +60,7 @@ class FusedAnomalyScorer:
         """Combine modality scores, attribute failure modes, and build ``HierarchyGraph``."""
         cfg = self.config
         graph = localized.graph
+        fused_thr, mem_trig, slot_mem_trig = cfg.resolve_thresholds(graph.object_class)
         node_scores: dict[str, NodeFusedScore] = {}
         node_flags_map: dict[str, list[AnomalyFlag]] = {n.node_id: [] for n in graph.nodes}
         summary_flags: list[AnomalyFlag] = []
@@ -91,14 +92,12 @@ class FusedAnomalyScorer:
             )
 
             slot_mem = mem_node.slot_normalized_score if mem_node is not None else 0.0
-            mem_fired = s_mem >= cfg.mem_trigger or (
-                node.parent_id is not None and slot_mem >= cfg.slot_mem_trigger
+            mem_fired = s_mem >= mem_trig or (
+                node.parent_id is not None and slot_mem >= slot_mem_trig
             )
             jepa_fired = s_jepa >= cfg.jepa_trigger
             struct_fired = s_struct >= cfg.struct_trigger and struct_node is not None
-            is_node_anomalous = (
-                s_total >= cfg.fused_threshold or mem_fired or jepa_fired or struct_fired
-            )
+            is_node_anomalous = s_total >= fused_thr or mem_fired or jepa_fired or struct_fired
 
             emitted_flags: list[AnomalyFlag] = []
             primary_modality: str = "nominal"
@@ -172,12 +171,12 @@ class FusedAnomalyScorer:
                             severity=self._severity(s_total),
                             reason=(
                                 f"Node '{nid}' fused contextual anomaly score "
-                                f"S_total={s_total:.2f} > threshold {cfg.fused_threshold:.2f}."
+                                f"S_total={s_total:.2f} > threshold {fused_thr:.2f}."
                             ),
                             target_slot_id=matched_sid,
-                            expected_value=cfg.fused_threshold,
+                            expected_value=fused_thr,
                             observed_value=s_total,
-                            delta=s_total - cfg.fused_threshold,
+                            delta=s_total - fused_thr,
                         )
                     )
 
@@ -199,9 +198,7 @@ class FusedAnomalyScorer:
 
         # Also check tile-level memory bank trigger when node-level pooling stayed below 1.0
         anomalous_tiles = tuple(
-            ts.image_bbox
-            for ts in memory_result.tile_scores
-            if ts.normalized_score >= cfg.mem_trigger
+            ts.image_bbox for ts in memory_result.tile_scores if ts.normalized_score >= mem_trig
         )
         if not summary_flags and anomalous_tiles:
             top_tile = max(memory_result.tile_scores, key=lambda ts: ts.normalized_score)

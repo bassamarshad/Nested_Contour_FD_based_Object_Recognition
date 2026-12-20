@@ -143,6 +143,20 @@ class ObjectStructuralScoreResult:
     image_struct_map: NDArray[np.float32] | None = None
 
 
+class CategoryOperatingThreshold(BaseModel):
+    """Calibrated per-category operating-point thresholds derived from nominal data."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mem_trigger: float = Field(gt=0.0, le=10.0, allow_inf_nan=False)
+    slot_mem_trigger: float = Field(gt=0.0, le=10.0, allow_inf_nan=False)
+    fused_threshold: float = Field(gt=0.0, le=10.0, allow_inf_nan=False)
+    target_fpr: float = Field(gt=0.0, lt=1.0, allow_inf_nan=False)
+    calibration_sample_count: int = Field(ge=1)
+    nominal_p99: float = Field(ge=0.0, allow_inf_nan=False)
+    nominal_max: float = Field(ge=0.0, allow_inf_nan=False)
+
+
 class FusedScorerConfig(BaseModel):
     """Weights, triggers, and failure-mode attribution thresholds for ``FusedAnomalyScorer``."""
 
@@ -163,6 +177,14 @@ class FusedScorerConfig(BaseModel):
     residual_box_peak_fraction: float = Field(default=0.55, gt=0.0, le=1.0, allow_inf_nan=False)
     residual_box_min_area_px: int = Field(default=8, ge=1, le=10000)
     residual_box_max_boxes: int = Field(default=3, ge=1, le=20)
+    per_category_thresholds: dict[str, CategoryOperatingThreshold] = Field(default_factory=dict)
+
+    def resolve_thresholds(self, object_class: str) -> tuple[float, float, float]:
+        """Return ``(fused_threshold, mem_trigger, slot_mem_trigger)`` for ``object_class``."""
+        cat = self.per_category_thresholds.get(object_class)
+        if cat is not None:
+            return cat.fused_threshold, cat.mem_trigger, cat.slot_mem_trigger
+        return self.fused_threshold, self.mem_trigger, self.slot_mem_trigger
 
 
 class NodeFusedScore(BaseModel):
@@ -227,3 +249,6 @@ class Pass2PipelineManifest(BaseModel):
     fused_config: FusedScorerConfig
     canvas_size: int = Field(gt=0)
     tile_scales: tuple[int, ...] = ()
+    bundle_id: str | None = None
+    created_at_utc: str | None = None
+    file_checksums: dict[str, str] = Field(default_factory=dict)

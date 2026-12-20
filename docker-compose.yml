@@ -61,3 +61,43 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+
+  serve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    image: hfor-p2-runtime:local
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${HFOR_MODELS_DIR:-/tmp/hfor_models}:/models:ro
+    ports:
+      - "${HFOR_PORT:-8000}:8000"
+    command:
+      - serve
+      - --model-dir
+      - ${HFOR_PIPELINE_DIR:-/models/pipeline}
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --backend
+      - ${HFOR_BACKEND:-neural_fpn}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

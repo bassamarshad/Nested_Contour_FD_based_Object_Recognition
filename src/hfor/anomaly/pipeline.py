@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
 
+from hfor.anomaly.bundle import (
+    compute_bundle_checksums,
+    derive_bundle_id,
+    verify_pipeline_bundle,
+)
+from hfor.anomaly.calibration import (
+    OperatingCalibrationConfig,
+    calibrate_operating_thresholds,
+)
 from hfor.anomaly.scorer import FusedAnomalyScorer
 from hfor.anomaly.structural import NominalStructuralModel
 from hfor.anomaly.types import (
+    CategoryOperatingThreshold,
     FusedScorerConfig,
     ObjectFusedAnomalyResult,
     Pass2PipelineManifest,
@@ -54,6 +65,8 @@ class Pass2AnomalyPipeline:
         fused_scorer: FusedAnomalyScorer,
         canvas_size: int,
         tile_scales: tuple[int, ...],
+        bundle_id: str | None = None,
+        checksums_verified: bool = False,
     ) -> None:
         self.embedding_config = embedding_config
         self.extractor = extractor
@@ -63,6 +76,8 @@ class Pass2AnomalyPipeline:
         self.fused_scorer = fused_scorer
         self.canvas_size = canvas_size
         self.tile_scales = tile_scales
+        self.bundle_id = bundle_id
+        self.checksums_verified = checksums_verified
 
     @classmethod
     def fit_from_localized(
@@ -76,6 +91,8 @@ class Pass2AnomalyPipeline:
         jepa_train_config: JepaTrainConfig | None = None,
         structural_config: StructuralConfig | None = None,
         fused_config: FusedScorerConfig | None = None,
+        calibrate_thresholds: bool = False,
+        calibration_config: OperatingCalibrationConfig | None = None,
     ) -> tuple[Pass2AnomalyPipeline, JepaTrainMetrics]:
         """Fit memory bank, JEPA predictor, and structural model from nominal objects."""
         if not train_localized:
@@ -146,7 +163,35 @@ class Pass2AnomalyPipeline:
             canvas_size=canvas_size,
             tile_scales=tile_scales,
         )
+        if calibrate_thresholds and val_localized:
+            pipeline.calibrate_from_localized(val_localized, cal_config=calibration_config)
         return pipeline, jepa_metrics
+
+    def calibrate_from_localized(
+        self,
+        nominal_localized: Sequence[LocalizedObjectResult],
+        *,
+        cal_config: OperatingCalibrationConfig | None = None,
+    ) -> dict[str, CategoryOperatingThreshold]:
+        """Calibrate per-category operating thresholds from held-out nominal objects."""
+        if not nominal_localized:
+            return {}
+        results = [self.inspect_localized(loc) for loc in nominal_localized]
+        calibrated = calibrate_operating_thresholds(
+            results,
+            base_config=self.fused_scorer.config,
+            cal_config=cal_config,
+        )
+        if calibrated:
+            merged = {
+                **self.fused_scorer.config.per_category_thresholds,
+                **calibrated,
+            }
+            updated_cfg = self.fused_scorer.config.model_copy(
+                update={"per_category_thresholds": merged}
+            )
+            self.fused_scorer = FusedAnomalyScorer(config=updated_cfg)
+        return calibrated
 
     def inspect_localized(
         self,
@@ -250,30 +295,59 @@ class Pass2AnomalyPipeline:
         self.jepa_runner.save(output_dir / "jepa")
         self.structural_model.save(output_dir / "structural_model.json")
 
+        manifest_path = output_dir / "pipeline_manifest.json"
+        if manifest_path.is_file():
+            manifest_path.unlink()
+        checksums = compute_bundle_checksums(output_dir)
+        bundle_id = derive_bundle_id(checksums)
+        created_at = datetime.now(UTC).isoformat()
+
         manifest = Pass2PipelineManifest(
             schema_version=SCHEMA_VERSION,
             embedding_config=self.embedding_config,
             fused_config=self.fused_scorer.config,
             canvas_size=self.canvas_size,
             tile_scales=self.tile_scales,
+            bundle_id=bundle_id,
+            created_at_utc=created_at,
+            file_checksums=checksums,
         )
-        manifest_path = output_dir / "pipeline_manifest.json"
         manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        self.bundle_id = bundle_id
+        self.checksums_verified = True
         return manifest_path
 
     @classmethod
-    def load(cls, model_dir: Path, *, device: str = "auto") -> Pass2AnomalyPipeline:
+    def load(
+        cls,
+        model_dir: Path,
+        *,
+        device: str = "auto",
+        verify_checksums: bool = True,
+        onnx_dir: Path | None = None,
+    ) -> Pass2AnomalyPipeline:
         """Load a persisted ``Pass2AnomalyPipeline`` from ``model_dir`` (read-only safe)."""
         manifest_path = model_dir / "pipeline_manifest.json"
         if not manifest_path.is_file():
             msg = f"Pipeline manifest not found: {manifest_path}"
             raise FileNotFoundError(msg)
+
+        checksums_verified = False
+        if verify_checksums:
+            checksums_verified, _ = verify_pipeline_bundle(model_dir, require_checksums=False)
+
         manifest = Pass2PipelineManifest.model_validate_json(
             manifest_path.read_text(encoding="utf-8")
         )
         resolved_device = str(resolve_encoder_device(device))
         emb_cfg = _override_embedding_device(manifest.embedding_config, resolved_device)
-        extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
+        if onnx_dir is not None:
+            from hfor.acceleration.onnx_encoder import OnnxDenseVisualEncoder
+
+            encoder = OnnxDenseVisualEncoder(onnx_dir)
+            extractor = HierarchicalEmbeddingExtractor(encoder, config=emb_cfg)
+        else:
+            extractor = HierarchicalEmbeddingExtractor(build_encoder(emb_cfg), config=emb_cfg)
         memory_bank = FaissNominalMemoryBank.load(model_dir / "bank")
         jepa_runner = JepaPredictorRunner.load(model_dir / "jepa", device=resolved_device)
         structural_model = NominalStructuralModel.load(model_dir / "structural_model.json")
@@ -288,4 +362,6 @@ class Pass2AnomalyPipeline:
             fused_scorer=fused_scorer,
             canvas_size=manifest.canvas_size,
             tile_scales=manifest.tile_scales,
+            bundle_id=manifest.bundle_id,
+            checksums_verified=checksums_verified,
         )
